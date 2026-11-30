@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Back folder / body gradient -->
+    <linearGradient id="folderBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F54A8"/>
+      <stop offset="100%" stop-color="#092C6B"/>
+    </linearGradient>
+
+    <!-- CAD sheet / Outlook grid tones -->
+    <linearGradient id="tileLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#70EEFF"/>
+      <stop offset="100%" stop-color="#28A8EA"/>
+    </linearGradient>
+    <linearGradient id="tileMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#28A8EA"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <linearGradient id="tileDeep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1490DF"/>
+      <stop offset="100%" stop-color="#0358A7"/>
+    </linearGradient>
+
+    <!-- Front envelope / folder flaps (Outlook Fluent style) -->
+    <linearGradient id="flapLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#28A8EA"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <linearGradient id="flapRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#50E6FF"/>
+      <stop offset="100%" stop-color="#1490DF"/>
+    </linearGradient>
+    <linearGradient id="flapBottom" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0F6CBD"/>
+      <stop offset="100%" stop-color="#004578"/>
+    </linearGradient>
+
+    <!-- Left floating badge (Microsoft 365 style) -->
+    <linearGradient id="badgeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1565C0"/>
+      <stop offset="100%" stop-color="#003B73"/>
+    </linearGradient>
+
+    <!-- Accent Microsoft Fluent Amber-Orange badge -->
+    <linearGradient id="accentBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFB900"/>
+      <stop offset="100%" stop-color="#EA6A00"/>
+    </linearGradient>
+
+    <!-- Clip front flaps cleanly to folder silhouette -->
+    <clipPath id="folderClip">
+      <path d="M 62 40
+               Q 62 28 74 28
+               L 124 28
+               Q 133 28 139 36
+               L 148 48
+               L 220 48
+               Q 234 48 234 62
+               L 234 214
+               Q 234 228 220 228
+               L 76 228
+               Q 62 228 62 214 Z"/>
+    </clipPath>
+
+    <filter id="softShadow" x="-15%" y="-15%" width="140%" height="140%">
+      <feDropShadow dx="2" dy="5" stdDeviation="5" flood-color="#001633" flood-opacity="0.30"/>
+    </filter>
+    <filter id="badgeShadow" x="-20%" y="-20%" width="150%" height="150%">
+      <feDropShadow dx="4" dy="6" stdDeviation="6" flood-color="#00122B" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Back Folder Shape with Tab -->
+  <path d="M 62 40
+           Q 62 28 74 28
+           L 124 28
+           Q 133 28 139 36
+           L 148 48
+           L 220 48
+           Q 234 48 234 62
+           L 234 214
+           Q 234 228 220 228
+           L 76 228
+           Q 62 228 62 214 Z"
+        fill="url(#folderBack)" />
+
+  <!-- Emerging Outlook-style Tonal Grid / CAD Blueprint Sheet -->
+  <g filter="url(#softShadow)">
+    <rect x="86" y="56" width="132" height="114" rx="10" fill="#0B5394"/>
+    <!-- 2x2 Fluent Tonal Tiles inside Sheet -->
+    <rect x="86" y="56" width="66" height="57" rx="8" fill="url(#tileLight)"/>
+    <rect x="152" y="56" width="66" height="57" rx="8" fill="url(#tileMid)"/>
+    <rect x="86" y="113" width="66" height="57" fill="url(#tileMid)"/>
+    <rect x="152" y="113" width="66" height="57" fill="url(#tileDeep)"/>
+    <!-- Crisp unobstructed CAD Crosshair & Drafting Grid on Right Tile -->
+    <g stroke="#FFFFFF" stroke-opacity="0.78" stroke-width="2.5" fill="none" stroke-linecap="round">
+      <circle cx="185" cy="84" r="14"/>
+      <line x1="166" y1="84" x2="204" y2="84"/>
+      <line x1="185" y1="65" x2="185" y2="103"/>
+      <line x1="126" y1="74" x2="142" y2="74"/>
+      <line x1="126" y1="86" x2="142" y2="86"/>
+      <line x1="126" y1="98" x2="136" y2="98"/>
+    </g>
+  </g>
+
+  <!-- Front Envelope / Archive Pocket (Exact Rounded Bottom Corners) -->
+  <g>
+    <path d="M 62 120 L 234 120 L 234 214 Q 234 228 220 228 L 76 228 Q 62 228 62 214 Z"
+          fill="url(#flapBottom)"/>
+    <path d="M 62 120 L 172 188 L 76 228 Q 62 228 62 214 Z"
+          fill="url(#flapLeft)"/>
+    <path d="M 234 120 L 234 214 Q 234 228 220 228 L 76 228 Z"
+          fill="url(#flapRight)"/>
+  </g>
+
+  <!-- Archive Download Circle Badge -->
+  <g filter="url(#softShadow)">
+    <circle cx="192" cy="186" r="24" fill="url(#accentBadge)"/>
+    <path d="M 192 173 L 192 195 M 182 186 L 192 197 L 202 186"
+          stroke="#FFFFFF" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+
+  <!-- Signature Microsoft 365 Left Floating Square Badge -->
+  <g filter="url(#badgeShadow)">
+    <rect x="16" y="76" width="106" height="106" rx="14" fill="url(#badgeGrad)"/>
+    <rect x="17" y="77" width="104" height="104" rx="13" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="1.5"/>
+    <!-- Crisp Bold Geometric 'C' (CAD) -->
+    <path d="M 88 107
+             C 83 101 76 98 68 98
+             C 51 98 40 111 40 129
+             C 40 147 51 160 68 160
+             C 77 160 84 157 88 151"
+          fill="none" stroke="#FFFFFF" stroke-width="14.5" stroke-linecap="round"/>
+  </g>
+</svg>

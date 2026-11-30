@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QIcon,
     QKeySequence,
     QShortcut,
     QTextCharFormat,
@@ -429,12 +430,36 @@ class StatCard(QFrame):
         self.value_label.setText(str(value))
 
 
+def _resolve_app_icon() -> QIcon:
+    """載入應用程式圖示（支援直譯執行與 PyInstaller 打包環境）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "app_icon.ico")
+    candidates.extend(
+        [
+            oa.BASE_DIR / "app_icon.ico",
+            Path(__file__).resolve().parent / "app_icon.ico",
+            Path(__file__).resolve().parent / "app_icon.png",
+        ]
+    )
+    for icon_path in candidates:
+        if icon_path.exists():
+            icon = QIcon(str(icon_path))
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
 class MainWindow(QMainWindow):
     """Outlook 附件自動分類歸檔工具主視窗。"""
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"Outlook 附件自動分類歸檔工具 {oa.APP_VERSION}")
+        app_icon = _resolve_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.resize(1040, 720)
         self.worker: ArchiveWorker | None = None
         self.rules: list[oa.ClassificationRule] = [] # type: ignore
@@ -1369,6 +1394,9 @@ def main() -> int:
         return oa.main(["--dry-run", "--limit", "5"])
 
     app = QApplication(sys.argv)
+    app_icon = _resolve_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     win = MainWindow()
     win.show()
     return app.exec()
