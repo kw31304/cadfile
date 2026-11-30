@@ -102,12 +102,16 @@ d:\圖檔\CAD\
 
 ---
 
-## 6. Windows 自動排程執行
+## 6. Windows 自動排程與可攜式共享設計（V1.2）
 
-- **啟動腳本 (`run_archiver.bat`)**：
-  - 明確切換工作目錄至程式資料夾（`cd /d "d:\圖檔\CAD\outlook_archiver"`）。
-  - 設定 `set PYTHONUTF8=1`，避免背景排程執行時因 Windows 系統預設代碼頁造成中文路徑或檔名編碼錯誤。
-  - 呼叫指定 Python 環境執行 `outlook_archiver.py`。
+- **可攜式設定檔 (`config.json`)**：
+  - 程式於 `BASE_DIR / "config.json"` 讀寫個人執行參數（`output_root_dir`、`days_back`、`target_account_email`、`target_folder_name`），並自 Git 版控排除，使多位使用者可共用同一份程式而互不干擾。
+  - **預設輸出目錄**：若執行路徑位於 `d:\圖檔\CAD\outlook_archiver\`（既有工作環境），自動維持預設輸出至 `d:\圖檔\CAD`；其他新安裝 / 同事環境預設輸出至 `BASE_DIR / "歸檔圖檔"`。
+  - **自動範本建立**：若 `rules.md` 尚不存在，啟動時自動建立入門範本；發布壓縮檔內附 `rules.example.md`（轉換為初始 `rules.md`）與 `README.md`。
+- **CLI 與排程啟動模式**：
+  - `OutlookArchiver_V1.2.exe --auto`：無聲背景執行歸檔（讀取 `config.json` 與 `rules.md`），不開啟 GUI 視窗，供 Windows 工作排程器呼叫。
+  - `GUI 內建「⏰ 自動排程」對話框`：可一鍵註冊、更新或移除 `OutlookAttachmentArchiver` 排程任務（預設每日 `08:30` 起每 `30` 分鐘執行）。
+  - 原始碼直譯環境仍可使用 `run_archiver.bat` 呼叫 `outlook_archiver.py`。
 - **Windows 工作排程器（Task Scheduler）設定注意事項**：
   - **安全性選項（關鍵）**：必須勾選「**只有在使用者登入時才執行**」，不可選擇「不管使用者是否登入都要執行」（否則程式會在背景 Session 0 執行，無法連接桌面登入中的 Outlook COM）。
   - **權限一致性**：排程執行的權限層級須與 `OUTLOOK.EXE` 一致（皆以一般使用者權限執行，勿混用系統管理員權限）。

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sys
 
-from PySide6.QtCore import QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSettings, Qt, QThread, QTime, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -26,6 +26,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -45,6 +47,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QTimeEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -452,6 +455,137 @@ def _resolve_app_icon() -> QIcon:
     return QIcon()
 
 
+class ScheduleDialog(QDialog):
+    """Windows 工作排程器一鍵設定對話框。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Windows 自動排程設定")
+        self.setMinimumWidth(480)
+        self._build_ui()
+        self._refresh_status()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        desc = QLabel(
+            "建立後將以目前設定檔（config.json）與分類規則（rules.md）於背景自動執行歸檔。\n"
+            "注意：需保持「僅在使用者登入時執行」，以正確連線桌面版 Classic Outlook。"
+        )
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        status_box = QGroupBox("目前排程狀態")
+        status_layout = QVBoxLayout(status_box)
+        self.status_label = QLabel("讀取中...")
+        self.status_label.setWordWrap(True)
+        status_layout.addWidget(self.status_label)
+        layout.addWidget(status_box)
+
+        form_box = QGroupBox("排程週期設定")
+        form = QFormLayout(form_box)
+
+        self.start_time_edit = QTimeEdit(QTime(8, 30))
+        self.start_time_edit.setDisplayFormat("HH:mm")
+        form.addRow("每日開始時間：", self.start_time_edit)
+
+        self.interval_combo = QComboBox()
+        for minutes in (15, 30, 60, 120):
+            self.interval_combo.addItem(f"每 {minutes} 分鐘", minutes)
+        self.interval_combo.setCurrentIndex(1)  # 預設 30 分鐘
+        form.addRow("重複執行間隔：", self.interval_combo)
+
+        exe_path, arguments, work_dir = oa.build_scheduler_command()
+        cmd_preview = f'"{exe_path}" {arguments}'.strip()
+        cmd_label = QLabel(cmd_preview)
+        cmd_label.setWordWrap(True)
+        cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("排程執行指令：", cmd_label)
+
+        dir_label = QLabel(work_dir)
+        dir_label.setWordWrap(True)
+        form.addRow("工作目錄：", dir_label)
+        layout.addWidget(form_box)
+
+        btn_row = QHBoxLayout()
+        self.apply_btn = QPushButton("建立 / 更新排程")
+        self.apply_btn.setObjectName("PrimaryBtn")
+        self.apply_btn.clicked.connect(self._on_apply)
+
+        self.remove_btn = QPushButton("移除排程")
+        self.remove_btn.setObjectName("DangerBtn")
+        self.remove_btn.clicked.connect(self._on_remove)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        button_box.button(QDialogButtonBox.StandardButton.Close).setText("關閉")
+        button_box.rejected.connect(self.reject)
+
+        btn_row.addWidget(self.apply_btn)
+        btn_row.addWidget(self.remove_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(button_box)
+        layout.addLayout(btn_row)
+
+    def _refresh_status(self) -> None:
+        info = oa.query_windows_scheduled_task(oa.DEFAULT_TASK_NAME)
+        if info is None:
+            self.status_label.setText(f"尚未建立工作排程（名稱：{oa.DEFAULT_TASK_NAME}）。")
+            self.remove_btn.setEnabled(False)
+            return
+
+        state = info.get("State", "未知")
+        next_run = info.get("NextRunTime", "") or "未排定"
+        interval = info.get("Interval", "") or ""
+        execute = info.get("Execute", "")
+        args = info.get("Arguments", "")
+        interval_text = f" ｜ 間隔：{interval}" if interval else ""
+        self.status_label.setText(
+            f"已啟用排程：{oa.DEFAULT_TASK_NAME}（狀態：{state}）\n"
+            f"下次執行：{next_run}{interval_text}\n"
+            f"執行命令：{execute} {args}".strip()
+        )
+        self.remove_btn.setEnabled(True)
+
+    def _on_apply(self) -> None:
+        start_time = self.start_time_edit.time().toString("HH:mm")
+        interval = int(self.interval_combo.currentData() or 30)
+        try:
+            oa.register_windows_scheduled_task(
+                task_name=oa.DEFAULT_TASK_NAME,
+                start_time=start_time,
+                interval_minutes=interval,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "排程設定失敗", f"無法建立或更新 Windows 排程：\n{exc}")
+            return
+
+        self._refresh_status()
+        QMessageBox.information(
+            self,
+            "排程已更新",
+            f"已建立背景排程「{oa.DEFAULT_TASK_NAME}」\n每日 {start_time} 起，每 {interval} 分鐘自動執行一次。",
+        )
+
+    def _on_remove(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "確認移除排程",
+            f"確定要移除 Windows 自動排程「{oa.DEFAULT_TASK_NAME}」嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            oa.remove_windows_scheduled_task(oa.DEFAULT_TASK_NAME)
+        except Exception as exc:
+            QMessageBox.critical(self, "移除排程失敗", f"無法移除 Windows 排程：\n{exc}")
+            return
+        self._refresh_status()
+        QMessageBox.information(self, "已完成", f"已移除 Windows 自動排程「{oa.DEFAULT_TASK_NAME}」。")
+
+
 class MainWindow(QMainWindow):
     """Outlook 附件自動分類歸檔工具主視窗。"""
 
@@ -463,6 +597,8 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(app_icon)
         self.resize(1040, 720)
         self.worker: ArchiveWorker | None = None
+        self.app_config = oa.load_app_config(oa.CONFIG_FILE)
+        oa.ensure_rules_file(oa.RULES_FILE)
         self.rules: list[oa.ClassificationRule] = [] # type: ignore
         self._report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
         self._filtered_report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
@@ -587,7 +723,8 @@ class MainWindow(QMainWindow):
         cfg_grid.setSpacing(8)
 
         cfg_grid.addWidget(QLabel("輸出根目錄："), 0, 0)
-        self.output_dir_edit = QLineEdit(str(oa.OUTPUT_ROOT_DIR))
+        self.output_dir_edit = QLineEdit(self.app_config.output_root_dir)
+        self.output_dir_edit.editingFinished.connect(self._save_app_config)
         browse_btn = QPushButton("瀏覽...")
         browse_btn.clicked.connect(self._browse_output_dir)
         cfg_grid.addWidget(self.output_dir_edit, 0, 1, 1, 3)
@@ -596,13 +733,15 @@ class MainWindow(QMainWindow):
         cfg_grid.addWidget(QLabel("掃描最近天數："), 1, 0)
         self.days_spin = QSpinBox()
         self.days_spin.setRange(0, 3650)
-        self.days_spin.setValue(oa.DAYS_BACK if oa.DAYS_BACK is not None else 0)
+        self.days_spin.setValue(self.app_config.days_back)
         self.days_spin.setSpecialValueText("0（不限天數）")
+        self.days_spin.valueChanged.connect(lambda _val: self._save_app_config())
         cfg_grid.addWidget(self.days_spin, 1, 1)
 
         cfg_grid.addWidget(QLabel("目標信箱（選填）："), 1, 2)
-        self.account_edit = QLineEdit(oa.TARGET_ACCOUNT_EMAIL or "")
+        self.account_edit = QLineEdit(self.app_config.target_account_email)
         self.account_edit.setPlaceholderText("留空使用 Outlook 預設帳號")
+        self.account_edit.editingFinished.connect(self._save_app_config)
         cfg_grid.addWidget(self.account_edit, 1, 3, 1, 2)
         layout.addWidget(cfg_box)
 
@@ -620,12 +759,16 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_run)
 
+        self.schedule_btn = QPushButton("⏰ 自動排程")
+        self.schedule_btn.clicked.connect(self._open_schedule_dialog)
+
         clear_log_btn = QPushButton("清除畫面日誌")
         clear_log_btn.clicked.connect(lambda: self.log_view.clear())
 
         btn_row.addWidget(self.run_btn)
         btn_row.addWidget(self.dry_run_btn)
         btn_row.addWidget(self.stop_btn)
+        btn_row.addWidget(self.schedule_btn)
         btn_row.addStretch()
         btn_row.addWidget(clear_log_btn)
         layout.addLayout(btn_row)
@@ -858,13 +1001,35 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 執行與日誌處理
     # ------------------------------------------------------------------
+    def _collect_app_config(self) -> oa.AppConfig:
+        output_text = self.output_dir_edit.text().strip() or self.app_config.output_root_dir
+        return oa.AppConfig(
+            output_root_dir=output_text,
+            days_back=self.days_spin.value(),
+            target_account_email=self.account_edit.text().strip(),
+            target_folder_name=self.app_config.target_folder_name,
+        )
+
+    def _save_app_config(self) -> None:
+        self.app_config = self._collect_app_config()
+        try:
+            oa.save_app_config(self.app_config, oa.CONFIG_FILE)
+        except Exception as exc:
+            self.status_label.setText(f"儲存設定檔失敗：{exc}")
+
+    def _open_schedule_dialog(self) -> None:
+        self._save_app_config()
+        dialog = ScheduleDialog(self)
+        dialog.exec()
+
     def _browse_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "選擇附件輸出根目錄", self.output_dir_edit.text())
         if chosen:
             self.output_dir_edit.setText(chosen)
+            self._save_app_config()
 
     def _open_output_dir(self) -> None:
-        target = Path(self.output_dir_edit.text().strip() or oa.OUTPUT_ROOT_DIR)
+        target = Path(self.output_dir_edit.text().strip() or self.app_config.output_root_dir)
         target.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
@@ -878,10 +1043,11 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             return
 
-        output_root = Path(self.output_dir_edit.text().strip() or str(oa.OUTPUT_ROOT_DIR))
-        days_val = self.days_spin.value()
+        self._save_app_config()
+        output_root = Path(self.app_config.output_root_dir)
+        days_val = self.app_config.days_back
         days_back = None if days_val == 0 else days_val
-        account = self.account_edit.text().strip() or None
+        account = self.app_config.target_account_email or None
 
         for card in (
             self.card_scanned,
@@ -1384,6 +1550,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "完成", "已清空防重複紀錄。")
 
     def closeEvent(self, event) -> None:
+        self._save_app_config()
         if self.worker and self.worker.isRunning():
             self.worker.request_cancel()
             self.worker.wait(5000)
@@ -1391,6 +1558,8 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    if "--auto" in sys.argv:
+        return oa.main([])
     if "--cli-dry-run" in sys.argv:
         return oa.main(["--dry-run", "--limit", "5"])
 

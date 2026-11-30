@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import html
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -27,14 +28,31 @@ from urllib.parse import quote
 # ==============================================================================
 # 可調參數設定區（依實際需求調整）
 # ==============================================================================
-APP_VERSION = "V1.1"
+APP_VERSION = "V1.2"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent
 )
 RULES_FILE = BASE_DIR / "rules.md"
-OUTPUT_ROOT_DIR = Path(r"d:\圖檔\CAD")
+CONFIG_FILE = BASE_DIR / "config.json"
+
+
+def get_default_output_root(base_dir: Path = BASE_DIR) -> Path:
+    """決定預設附件輸出根目錄（相容原 d:\\圖檔\\CAD 環境與同事免安裝資料夾）。"""
+    legacy_root = Path(r"d:\圖檔\CAD")
+    try:
+        if (
+            legacy_root.exists()
+            and base_dir.resolve() == (legacy_root / "outlook_archiver").resolve()
+        ):
+            return legacy_root
+    except Exception:
+        pass
+    return base_dir / "歸檔圖檔"
+
+
+OUTPUT_ROOT_DIR = get_default_output_root(BASE_DIR)
 STATE_DB_PATH = BASE_DIR / "state.db"
 LOG_FILE_PATH = BASE_DIR / "logs" / "archiver.log"
 
@@ -261,6 +279,206 @@ def save_rules_markdown(rules_path: Path, rules: Sequence[ClassificationRule]) -
     lines.append("")
     rules_path.parent.mkdir(parents=True, exist_ok=True)
     rules_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def ensure_rules_file(rules_path: Path = RULES_FILE) -> bool:
+    """若 rules.md 尚不存在，建立乾淨的入門範本規則檔。回傳是否為新建。"""
+    if rules_path.exists():
+        return False
+    starter_rules = [
+        ClassificationRule(
+            folder_name="範例客戶A",
+            subjects=("範例客戶A",),
+            senders=("王小明",),
+            emails=("@example.com",),
+            attachments=("EX-",),
+            bodies=(),
+        ),
+    ]
+    save_rules_markdown(rules_path, starter_rules)
+    return True
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """可攜式使用者設定（儲存於程式同目錄 config.json）。"""
+
+    output_root_dir: str
+    days_back: int = 7
+    target_account_email: str = ""
+    target_folder_name: str = ""
+
+
+def load_app_config(
+    config_path: Path = CONFIG_FILE,
+    base_dir: Path = BASE_DIR,
+) -> AppConfig:
+    """讀取 config.json；若不存在或損毀則回傳預設設定。"""
+    default_out = str(get_default_output_root(base_dir))
+    default_days = DAYS_BACK if DAYS_BACK is not None else 7
+    default_acct = TARGET_ACCOUNT_EMAIL or ""
+    default_folder = TARGET_FOLDER_NAME or ""
+
+    if not config_path.exists():
+        return AppConfig(
+            output_root_dir=default_out,
+            days_back=default_days,
+            target_account_email=default_acct,
+            target_folder_name=default_folder,
+        )
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("config.json format error")
+        out_dir = str(raw.get("output_root_dir") or "").strip() or default_out
+        days_val = int(raw.get("days_back", default_days))
+        if days_val < 0:
+            days_val = default_days
+        acct = str(raw.get("target_account_email") or "").strip()
+        folder = str(raw.get("target_folder_name") or "").strip()
+        return AppConfig(
+            output_root_dir=out_dir,
+            days_back=days_val,
+            target_account_email=acct,
+            target_folder_name=folder,
+        )
+    except Exception:
+        return AppConfig(
+            output_root_dir=default_out,
+            days_back=default_days,
+            target_account_email=default_acct,
+            target_folder_name=default_folder,
+        )
+
+
+def save_app_config(cfg: AppConfig, config_path: Path = CONFIG_FILE) -> None:
+    """將使用者設定寫入 config.json。"""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "output_root_dir": cfg.output_root_dir,
+        "days_back": cfg.days_back,
+        "target_account_email": cfg.target_account_email,
+        "target_folder_name": cfg.target_folder_name,
+    }
+    config_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+DEFAULT_TASK_NAME = "OutlookAttachmentArchiver"
+
+
+def build_scheduler_command(
+    base_dir: Path = BASE_DIR,
+    *,
+    is_frozen: bool | None = None,
+    executable_path: str | None = None,
+) -> tuple[str, str, str]:
+    """回傳工作排程器使用的 (Execute, Arguments, WorkingDirectory)。"""
+    frozen = getattr(sys, "frozen", False) if is_frozen is None else is_frozen
+    exe = executable_path or sys.executable
+    if frozen:
+        exe_path = Path(exe).resolve()
+        return str(exe_path), "--auto", str(exe_path.parent)
+
+    venv_pythonw = base_dir / ".venv" / "Scripts" / "pythonw.exe"
+    if venv_pythonw.exists():
+        py_exec = str(venv_pythonw)
+    else:
+        exe_p = Path(exe)
+        pyw_sibling = exe_p.with_name("pythonw.exe")
+        py_exec = str(pyw_sibling if pyw_sibling.exists() else exe_p)
+    script_path = base_dir / "outlook_archiver.py"
+    return py_exec, f'-X utf8 "{script_path}"', str(base_dir)
+
+
+def _run_powershell_no_window(script: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def query_windows_scheduled_task(task_name: str = DEFAULT_TASK_NAME) -> dict[str, str] | None:
+    """查詢目前 Windows 工作排程狀態，找不到時回傳 None。"""
+    ps = (
+        f"$t = Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue; "
+        "if (-not $t) { exit 0 }; "
+        "$i = Get-ScheduledTaskInfo -TaskName $t.TaskName; "
+        "$trig = $t.Triggers | Select-Object -First 1; "
+        "[PSCustomObject]@{"
+        "  TaskName=$t.TaskName;"
+        "  State=[string]$t.State;"
+        "  Execute=$t.Actions[0].Execute;"
+        "  Arguments=[string]$t.Actions[0].Arguments;"
+        "  StartBoundary=[string]$trig.StartBoundary;"
+        "  Interval=[string]$trig.Repetition.Interval;"
+        "  NextRunTime=if($i.NextRunTime){$i.NextRunTime.ToString('yyyy-MM-dd HH:mm')}else{''}"
+        "} | ConvertTo-Json -Compress"
+    )
+    res = _run_powershell_no_window(ps)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        data = json.loads(res.stdout.strip())
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def register_windows_scheduled_task(
+    *,
+    task_name: str = DEFAULT_TASK_NAME,
+    start_time: str = "08:30",
+    interval_minutes: int = 30,
+    base_dir: Path = BASE_DIR,
+) -> None:
+    """建立或更新背景靜默自動歸檔 Windows 排程（僅在使用者登入時執行）。"""
+    execute, args, workdir = build_scheduler_command(base_dir=base_dir)
+    # 以單引號跳脫 PowerShell 字串
+    exec_ps = execute.replace("'", "''")
+    args_ps = args.replace("'", "''")
+    work_ps = workdir.replace("'", "''")
+    args_param = f"-Argument '{args_ps}'" if args else ""
+
+    ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$action = New-ScheduledTaskAction -Execute '{exec_ps}' {args_param} -WorkingDirectory '{work_ps}'; "
+        f"$trigger = New-ScheduledTaskTrigger -Daily -At '{start_time}'; "
+        f"$rep = (New-ScheduledTaskTrigger -Once -At '{start_time}' "
+        f"-RepetitionInterval (New-TimeSpan -Minutes {int(interval_minutes)}) "
+        "-RepetitionDuration (New-TimeSpan -Hours 23 -Minutes 55)).Repetition; "
+        "$trigger.Repetition = $rep; "
+        "$principal = New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" "
+        "-LogonType Interactive -RunLevel Limited; "
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15); "
+        f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger "
+        "-Principal $principal -Settings $settings "
+        "-Description '定時自動歸檔 Outlook 信件附件（背景靜默執行）' -Force | Out-Null"
+    )
+    res = _run_powershell_no_window(ps, timeout=20)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "設定排程失敗")
+
+
+def remove_windows_scheduled_task(task_name: str = DEFAULT_TASK_NAME) -> None:
+    """移除 Windows 自動排程任務。"""
+    ps = (
+        f"$t = Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue; "
+        "if ($t) { Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false }"
+    )
+    res = _run_powershell_no_window(ps, timeout=15)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "移除排程失敗")
 
 
 def match_rule(
@@ -1518,7 +1736,7 @@ def process_mailbox(
     return stats
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser(default_days: int = DAYS_BACK or 7) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Outlook 附件自動分類歸檔工具")
     parser.add_argument(
         "--dry-run",
@@ -1528,8 +1746,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--days",
         type=int,
-        default=DAYS_BACK,
+        default=default_days,
         help="覆寫掃描最近天數（設為 0 表示不限天數）",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="覆寫附件輸出根目錄",
+    )
+    parser.add_argument(
+        "--account",
+        type=str,
+        default=None,
+        help="覆寫目標信箱帳號",
     )
     parser.add_argument(
         "--limit",
@@ -1551,18 +1781,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    cfg = load_app_config(CONFIG_FILE, BASE_DIR)
+    args = build_arg_parser(default_days=cfg.days_back).parse_args(argv)
     logger = setup_logging(LOG_FILE_PATH, verbose=args.verbose)
     days_back = None if args.days == 0 else args.days
+    output_root = Path(args.output_dir.strip()) if args.output_dir else Path(cfg.output_root_dir)
+    account_email = (args.account.strip() if args.account is not None else cfg.target_account_email) or None
+    folder_name = cfg.target_folder_name or None
 
     logger.info(
-        "=== 開始執行 Outlook 附件歸檔工具 %s (dry_run=%s, days_back=%s) ===",
+        "=== 開始執行 Outlook 附件歸檔工具 %s (dry_run=%s, days_back=%s, output=%s) ===",
         APP_VERSION,
         args.dry_run,
         days_back,
+        output_root,
     )
 
     try:
+        if ensure_rules_file(RULES_FILE):
+            logger.info("未偵測到 rules.md，已自動建立範本規則檔：%s", RULES_FILE)
         rules = parse_rules_markdown(RULES_FILE)
         logger.info("已載入 %d 條分類規則：%s", len(rules), [r.folder_name for r in rules])
     except Exception as exc:
@@ -1572,14 +1809,14 @@ def main(argv: list[str] | None = None) -> int:
     state_store = StateStore(STATE_DB_PATH)
     try:
         _, namespace = connect_outlook(logger)
-        folder = resolve_target_folder(namespace, TARGET_ACCOUNT_EMAIL, TARGET_FOLDER_NAME)
+        folder = resolve_target_folder(namespace, account_email, folder_name)
         logger.info("已定位目標資料夾：%s", getattr(folder, "FolderPath", getattr(folder, "Name", "")))
 
         stats = process_mailbox(
             folder=folder,
             rules=rules,
             state_store=state_store,
-            output_root=OUTPUT_ROOT_DIR,
+            output_root=output_root,
             logger=logger,
             dry_run=args.dry_run,
             days_back=days_back,

@@ -636,6 +636,69 @@ class TestOutlookArchiver(unittest.TestCase):
         hit3 = oa.filter_archive_report_records(records, keywords=q3.keywords, time_windows=q3.time_windows)
         self.assertEqual({r.filename for r in hit3}, {"訂單-4070.pdf", "HHJ-101.dwg"})
 
+    def test_v12_portable_config_rules_and_scheduler_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "tool"
+            app_dir.mkdir(parents=True, exist_ok=True)
+
+            # 全新環境預設輸出目錄應為 <BASE_DIR>\歸檔圖檔
+            default_out = oa.get_default_output_root(app_dir)
+            self.assertEqual(default_out, app_dir / "歸檔圖檔")
+
+            # 原生開發 / 既有 d:\圖檔\CAD\outlook_archiver 環境應維持輸出至 d:\圖檔\CAD
+            legacy_app_dir = Path(r"d:\圖檔\CAD\outlook_archiver")
+            if legacy_app_dir.exists():
+                self.assertEqual(oa.get_default_output_root(legacy_app_dir), Path(r"d:\圖檔\CAD"))
+
+            # config.json 讀寫與損毀容錯
+            cfg_path = app_dir / "config.json"
+            cfg_init = oa.load_app_config(cfg_path, base_dir=app_dir)
+            self.assertEqual(cfg_init.output_root_dir, str(app_dir / "歸檔圖檔"))
+
+            custom_cfg = oa.AppConfig(
+                output_root_dir=str(root / "MyCAD"),
+                days_back=14,
+                target_account_email="colleague@example.com",
+                target_folder_name="",
+            )
+            oa.save_app_config(custom_cfg, cfg_path)
+            reloaded = oa.load_app_config(cfg_path, base_dir=app_dir)
+            self.assertEqual(reloaded, custom_cfg)
+
+            cfg_path.write_text("{broken json", encoding="utf-8")
+            fallback = oa.load_app_config(cfg_path, base_dir=app_dir)
+            self.assertEqual(fallback.output_root_dir, str(app_dir / "歸檔圖檔"))
+
+            # ensure_rules_file 僅於檔案不存在時建立範本，不覆蓋既有規則
+            rules_path = app_dir / "rules.md"
+            self.assertTrue(oa.ensure_rules_file(rules_path))
+            self.assertTrue(rules_path.exists())
+            parsed_starter = oa.parse_rules_markdown(rules_path)
+            self.assertEqual(len(parsed_starter), 1)
+            self.assertEqual(parsed_starter[0].folder_name, "範例客戶A")
+
+            rules_path.write_text("# 自訂規則\n", encoding="utf-8")
+            self.assertFalse(oa.ensure_rules_file(rules_path))
+            self.assertEqual(rules_path.read_text(encoding="utf-8"), "# 自訂規則\n")
+
+            # build_scheduler_command：EXE 與直譯模式
+            fake_exe = str(app_dir / "OutlookArchiver_V1.2.exe")
+            exe_cmd, exe_args, exe_cwd = oa.build_scheduler_command(
+                base_dir=app_dir, is_frozen=True, executable_path=fake_exe
+            )
+            self.assertEqual(Path(exe_cmd), Path(fake_exe).resolve())
+            self.assertEqual(exe_args, "--auto")
+            self.assertEqual(Path(exe_cwd), Path(fake_exe).resolve().parent)
+
+            py_cmd, py_args, py_cwd = oa.build_scheduler_command(
+                base_dir=app_dir, is_frozen=False, executable_path=r"C:\Python313\python.exe"
+            )
+            self.assertTrue(py_cmd.endswith("python.exe") or py_cmd.endswith("pythonw.exe"))
+            self.assertIn("-X utf8", py_args)
+            self.assertIn("outlook_archiver.py", py_args)
+            self.assertEqual(Path(py_cwd), app_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
