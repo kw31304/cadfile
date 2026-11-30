@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 from datetime import datetime
 import importlib.util
 import logging
@@ -1392,6 +1393,13 @@ class MainWindow(QMainWindow):
 def main() -> int:
     if "--cli-dry-run" in sys.argv:
         return oa.main(["--dry-run", "--limit", "5"])
+
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            f"CADTools.OutlookArchiver.{oa.APP_VERSION}"
+        )
+    except Exception:
+        pass
 
     app = QApplication(sys.argv)
     app_icon = _resolve_app_icon()
