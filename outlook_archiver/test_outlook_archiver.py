@@ -699,6 +699,153 @@ class TestOutlookArchiver(unittest.TestCase):
             self.assertIn("outlook_archiver.py", py_args)
             self.assertEqual(Path(py_cwd), app_dir)
 
+    def test_integrity_audit_repair_missing_and_modified_original_backup(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+
+            # 模擬舊版沒有 file_size / sha256 欄位的資料庫，驗證自動 ALTER TABLE 與指紋回填
+            legacy_file = root / "合宏展" / "2026-12-01_AM0900" / "legacy.dwg"
+            legacy_file.parent.mkdir(parents=True, exist_ok=True)
+            legacy_file.write_bytes(b"legacy-v1-content")
+
+            raw_conn = sqlite3.connect(db_path)
+            with raw_conn:
+                raw_conn.execute(
+                    """
+                    CREATE TABLE processed_attachments (
+                        message_key TEXT NOT NULL,
+                        attachment_key TEXT NOT NULL,
+                        saved_path TEXT NOT NULL,
+                        target_folder TEXT NOT NULL,
+                        processed_at TEXT NOT NULL,
+                        PRIMARY KEY (message_key, attachment_key)
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    """
+                    INSERT INTO processed_attachments
+                        (message_key, attachment_key, saved_path, target_folder, processed_at)
+                    VALUES ('<legacy-msg>', '1:legacy.dwg:5000', ?, '合宏展', '2026-12-01T09:00:00')
+                    """,
+                    (str(legacy_file),),
+                )
+            raw_conn.close()
+
+            store = oa.StateStore(db_path)
+            logger = logging.getLogger("test_integrity")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            try:
+                # 首次稽核應自動回填舊檔指紋，無缺檔或變更
+                audit0 = oa.inspect_archived_files(store)
+                self.assertEqual(audit0.total_records, 1)
+                self.assertEqual(audit0.backfilled_count, 1)
+                self.assertEqual(audit0.missing_count, 0)
+                self.assertEqual(audit0.modified_count, 0)
+
+                # 再透過 process_mailbox 下載兩筆新圖檔並記錄指紋
+                rules = [oa.ClassificationRule("合宏展", ("合宏展",), (), (), (), ())]
+                mail = DummyMailItem(
+                    subject="合宏展 測試圖檔",
+                    sender_name="王先生",
+                    sender_email="wang@hhj.com.tw",
+                    internet_id="<msg-repair@example.com>",
+                    attachments=[
+                        DummyAttachment("A01.dwg", 12000, payload=b"original-A01-cad-bytes"),
+                        DummyAttachment("B02.dwg", 15000, payload=b"original-B02-cad-bytes"),
+                    ],
+                    received_time=datetime.now().replace(hour=10, minute=15, second=0, microsecond=0),
+                )
+                folder = DummyFolder([mail])
+                oa.process_mailbox(
+                    folder=folder,
+                    rules=rules,
+                    state_store=store,
+                    output_root=root,
+                    logger=logger,
+                    days_back=7,
+                    use_datetime_subfolder=True,
+                    save_email_html=False,
+                )
+
+                tracked = {Path(r.saved_path).name: r for r in store.list_tracked_attachments()}
+                path_a = Path(tracked["A01.dwg"].saved_path)
+                path_b = Path(tracked["B02.dwg"].saved_path)
+                self.assertIsNotNone(tracked["A01.dwg"].sha256)
+                self.assertIsNotNone(tracked["B02.dwg"].sha256)
+
+                # 模擬手動刪除 A01.dwg，並手動編輯 B02.dwg
+                path_a.unlink()
+                path_b.write_bytes(b"edited-by-user-B02-cad-bytes")
+
+                audit1 = oa.inspect_archived_files(store)
+                self.assertEqual(audit1.missing_count, 1)
+                self.assertEqual(audit1.modified_count, 1)
+                self.assertEqual(audit1.ok_count, 1)  # legacy.dwg 仍完好
+
+                # 執行補齊：A01.dwg 應還原至原路徑；B02.dwg 保留修改版並另存 B02_原始檔.dwg
+                repair_stats = oa.repair_archived_files(
+                    folder=folder,
+                    state_store=store,
+                    issues=list(audit1.issues),
+                    logger=logger,
+                )
+                self.assertEqual(repair_stats["restored_missing"], 1)
+                self.assertEqual(repair_stats["saved_original_backups"], 1)
+                self.assertEqual(repair_stats["not_found"], 0)
+                self.assertEqual(repair_stats["errors"], 0)
+
+                self.assertTrue(path_a.exists())
+                self.assertEqual(path_a.read_bytes(), b"original-A01-cad-bytes")
+                self.assertEqual(path_b.read_bytes(), b"edited-by-user-B02-cad-bytes")
+                backup_b = path_b.parent / "B02_原始檔.dwg"
+                self.assertTrue(backup_b.exists())
+                self.assertEqual(backup_b.read_bytes(), b"original-B02-cad-bytes")
+
+                # 補齊後應寫入資料庫與報表清單（包含 B02_原始檔.dwg）
+                report_filenames = {Path(row[2]).name for row in store.list_downloaded_attachments()}
+                self.assertIn("B02_原始檔.dwg", report_filenames)
+
+                # 補齊後再次檢查：A01 與 B02_原始檔 正常，B02 標記為已有原始備份（不再重複存檔）
+                audit2 = oa.inspect_archived_files(store)
+                self.assertEqual(audit2.missing_count, 0)
+                self.assertEqual(audit2.modified_count, 0)
+                self.assertEqual(audit2.backed_up_count, 1)
+                self.assertEqual(audit2.ok_count, 3)
+
+                repeat_stats = oa.repair_archived_files(
+                    folder=folder,
+                    state_store=store,
+                    issues=list(audit2.issues),
+                    logger=logger,
+                )
+                self.assertEqual(repeat_stats["saved_original_backups"], 0)
+                self.assertEqual(repeat_stats["skipped_existing_backup"], 1)
+
+                # 若使用者刪除 B02_原始檔.dwg，應可再偵測缺檔並精準補回原路徑而不產生 _1 重複檔
+                backup_b.unlink()
+                audit3 = oa.inspect_archived_files(store)
+                self.assertEqual(audit3.missing_count, 1)
+                self.assertEqual(audit3.modified_count, 1)
+                restore_backup_stats = oa.repair_archived_files(
+                    folder=folder,
+                    state_store=store,
+                    issues=list(audit3.issues),
+                    logger=logger,
+                )
+                self.assertEqual(restore_backup_stats["restored_missing"], 1)
+                self.assertEqual(restore_backup_stats["saved_original_backups"], 0)
+                self.assertEqual(restore_backup_stats["skipped_existing_backup"], 1)
+                self.assertTrue(backup_b.exists())
+                self.assertFalse((path_b.parent / "B02_原始檔_1.dwg").exists())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

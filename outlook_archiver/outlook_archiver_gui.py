@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import csv
 import ctypes
 from datetime import datetime
@@ -181,6 +182,109 @@ class ArchiveWorker(QThread):
             pythoncom.CoUninitialize()
 
         self.finished_run.emit(stats, error_msg)
+
+
+class AuditWorker(QThread):
+    """在背景執行緒比對 state.db 與磁碟檔案指紋，避免大量檔案掃描卡住介面。"""
+
+    progress_updated = Signal(int, int, str)
+    finished_audit = Signal(object, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cancel_flag = False
+
+    def request_cancel(self) -> None:
+        self._cancel_flag = True
+
+    def run(self) -> None:
+        error_msg = ""
+        result = oa.IntegrityAuditResult(0, 0, 0, 0, 0, 0, ())
+        if not oa.STATE_DB_PATH.exists():
+            self.finished_audit.emit(result, error_msg)
+            return
+
+        state_store = oa.StateStore(oa.STATE_DB_PATH)
+        try:
+            result = oa.inspect_archived_files(
+                state_store,
+                backfill_legacy=True,
+                cancel_requested=lambda: self._cancel_flag,
+                progress_callback=lambda idx, total, name: self.progress_updated.emit(
+                    idx, total, name
+                ),
+            )
+        except Exception as exc:
+            error_msg = str(exc)
+        finally:
+            state_store.close()
+
+        self.finished_audit.emit(result, error_msg)
+
+
+class RepairWorker(QThread):
+    """在背景執行緒從 Classic Outlook 補齊缺檔與另存已變更檔案之原始檔。"""
+
+    progress_updated = Signal(dict, str)
+    finished_repair = Signal(dict, str)
+
+    def __init__(
+        self,
+        *,
+        issues: list[oa.IntegrityIssue],
+        account_email: str | None,
+    ) -> None:
+        super().__init__()
+        self.issues = list(issues)
+        self.account_email = account_email
+        self._cancel_flag = False
+
+    def request_cancel(self) -> None:
+        self._cancel_flag = True
+
+    def run(self) -> None:
+        import pythoncom  # type: ignore
+
+        pythoncom.CoInitialize()
+        logger = oa.setup_logging(oa.LOG_FILE_PATH, verbose=False)
+        stats = {
+            "checked_mails": 0,
+            "restored_missing": 0,
+            "saved_original_backups": 0,
+            "skipped_existing_backup": 0,
+            "not_found": 0,
+            "errors": 0,
+        }
+        error_msg = ""
+        state_store = oa.StateStore(oa.STATE_DB_PATH)
+        try:
+            logger.info("=== [缺檔與變更比對補齊] 開始處理 %d 個項目 ===", len(self.issues))
+            _, namespace = oa.connect_outlook(logger)
+            folder = oa.resolve_target_folder(namespace, self.account_email, oa.TARGET_FOLDER_NAME)
+            stats = oa.repair_archived_files(
+                folder=folder,
+                state_store=state_store,
+                issues=self.issues,
+                logger=logger,
+                cancel_requested=lambda: self._cancel_flag,
+                progress_callback=lambda s, subj: self.progress_updated.emit(s, subj),
+            )
+            logger.info(
+                "=== [缺檔與變更比對補齊] 結束 | 補齊缺檔: %d | 另存原始檔: %d | 已有備份略過: %d | 找不到: %d | 錯誤: %d ===",
+                stats["restored_missing"],
+                stats["saved_original_backups"],
+                stats["skipped_existing_backup"],
+                stats["not_found"],
+                stats["errors"],
+            )
+        except Exception as exc:
+            error_msg = str(exc)
+            logger.exception("補齊作業發生錯誤：%s", exc)
+        finally:
+            state_store.close()
+            pythoncom.CoUninitialize()
+
+        self.finished_repair.emit(stats, error_msg)
 
 
 _THEMES: dict[str, dict[str, str]] = {
@@ -588,6 +692,287 @@ class ScheduleDialog(QDialog):
         QMessageBox.information(self, "已完成", f"已移除 Windows 自動排程「{oa.DEFAULT_TASK_NAME}」。")
 
 
+class IntegrityCheckDialog(QDialog):
+    """比對 state.db 與磁碟檔案指紋，檢查缺檔與已修改檔案並從 Outlook 補齊/另存原始檔。"""
+
+    def __init__(
+        self,
+        *,
+        account_email: str | None,
+        on_repaired: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.account_email = account_email
+        self.on_repaired = on_repaired
+        self.worker: RepairWorker | None = None
+        self.audit_worker: AuditWorker | None = None
+        self.audit_result: oa.IntegrityAuditResult | None = None
+        self.setWindowTitle("檔案完整性檢查（缺檔補齊與指紋比對）")
+        self.resize(900, 540)
+        self._build_ui()
+        self.run_audit()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "系統會比對 state.db 與本機磁碟檔案的 SHA-256 指紋：\n"
+            "• ❌ 缺檔（已刪除或被移走）：從 Outlook 重新抓取並補回原歸檔路徑。\n"
+            "• 📝 內容已變更（曾被編輯修改）：保留您修改後的檔案，並於同資料夾另存「_原始檔」備份。"
+        )
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        self.summary_label = QLabel("正在檢查資料庫與磁碟檔案...")
+        self.summary_label.setStyleSheet("font-weight: 600;")
+        layout.addWidget(self.summary_label)
+
+        self.issue_tree = QTreeWidget()
+        self.issue_tree.setColumnCount(5)
+        self.issue_tree.setHeaderLabels(
+            ["處理動作", "廠商", "檔名", "詳細說明 / 大小比對", "原歸檔路徑"]
+        )
+        self.issue_tree.setAlternatingRowColors(True)
+        header = self.issue_tree.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.issue_tree.setColumnWidth(2, 200)
+        self.issue_tree.setColumnWidth(3, 250)
+        layout.addWidget(self.issue_tree, stretch=1)
+
+        self.progress_label = QLabel("就緒")
+        layout.addWidget(self.progress_label)
+
+        btn_row = QHBoxLayout()
+        self.select_all_btn = QPushButton("全選需處理")
+        self.select_all_btn.clicked.connect(lambda: self._set_all_checks(True))
+        self.unselect_all_btn = QPushButton("取消全選")
+        self.unselect_all_btn.clicked.connect(lambda: self._set_all_checks(False))
+        self.reaudit_btn = QPushButton("🔍 重新比對")
+        self.reaudit_btn.clicked.connect(self.run_audit)
+
+        self.repair_btn = QPushButton("🔧 開始補齊缺檔 / 另存原始檔")
+        self.repair_btn.setObjectName("PrimaryBtn")
+        self.repair_btn.clicked.connect(self._start_repair)
+
+        self.stop_btn = QPushButton("⏹ 停止")
+        self.stop_btn.setObjectName("DangerBtn")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._stop_repair)
+
+        close_btn = QPushButton("關閉")
+        close_btn.clicked.connect(self.close)
+
+        btn_row.addWidget(self.select_all_btn)
+        btn_row.addWidget(self.unselect_all_btn)
+        btn_row.addWidget(self.reaudit_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(self.repair_btn)
+        btn_row.addWidget(self.stop_btn)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    @staticmethod
+    def _format_size(num: int | None) -> str:
+        if num is None:
+            return "未知"
+        if num < 1024:
+            return f"{num} B"
+        if num < 1024 * 1024:
+            return f"{num / 1024:.1f} KB"
+        return f"{num / (1024 * 1024):.2f} MB"
+
+    def run_audit(self) -> None:
+        if (self.worker and self.worker.isRunning()) or (
+            self.audit_worker and self.audit_worker.isRunning()
+        ):
+            return
+
+        self.issue_tree.clear()
+        self.summary_label.setText("正在背景比對資料庫與本機磁碟檔案...")
+        self.progress_label.setText("準備開始比對（大型 CAD 圖檔可能需要數秒，可隨時停止）...")
+        self.repair_btn.setEnabled(False)
+        self.reaudit_btn.setEnabled(False)
+        self.select_all_btn.setEnabled(False)
+        self.unselect_all_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+
+        self.audit_worker = AuditWorker()
+        self.audit_worker.progress_updated.connect(self._on_audit_progress)
+        self.audit_worker.finished_audit.connect(self._on_audit_finished)
+        self.audit_worker.start()
+
+    def _on_audit_progress(self, idx: int, total: int, filename: str) -> None:
+        self.summary_label.setText(f"正在比對本機檔案指紋：{idx} / {total}")
+        self.progress_label.setText(f"目前檢查：{filename}")
+
+    def _on_audit_finished(self, result_obj: object, error_msg: str) -> None:
+        self.stop_btn.setEnabled(False)
+        self.reaudit_btn.setEnabled(True)
+
+        if error_msg or not isinstance(result_obj, oa.IntegrityAuditResult):
+            self.summary_label.setText("比對失敗")
+            self.progress_label.setText(f"比對失敗：{error_msg}")
+            if error_msg:
+                QMessageBox.warning(self, "檢查失敗", error_msg)
+            return
+
+        result = result_obj
+        self.audit_result = result
+        self.summary_label.setText(
+            f"共檢查 {result.total_records} 筆紀錄 ｜ 正常：{result.ok_count} ｜ "
+            f"建立舊檔指紋：{result.backfilled_count} ｜ ❌ 缺檔：{result.missing_count} ｜ "
+            f"📝 已變更：{result.modified_count} ｜ 💾 已另存備份：{result.backed_up_count}"
+        )
+
+        self.issue_tree.setUpdatesEnabled(False)
+        try:
+            self.issue_tree.clear()
+            for issue in result.issues:
+                file_name = Path(issue.saved_path).name
+                if issue.status == "missing":
+                    status_text = "❌ 缺檔（補抓回原路徑）"
+                    detail_text = f"檔案已遺失（原大小：{self._format_size(issue.expected_size)}）"
+                    checked = True
+                elif issue.status == "modified":
+                    status_text = "📝 已變更（另存 _原始檔）"
+                    detail_text = (
+                        f"雜湊不同：{self._format_size(issue.expected_size)} → "
+                        f"{self._format_size(issue.actual_size)}"
+                    )
+                    checked = True
+                else:
+                    backup_name = Path(issue.existing_backup_path or "").name
+                    status_text = "💾 已變更（已有原始備份）"
+                    detail_text = f"已存在備份：{backup_name}"
+                    checked = False
+
+                item = QTreeWidgetItem(
+                    [status_text, issue.target_folder, file_name, detail_text, issue.saved_path]
+                )
+                item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                )
+                item.setCheckState(
+                    0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+                item.setData(0, Qt.ItemDataRole.UserRole, issue)
+                self.issue_tree.addTopLevelItem(item)
+        finally:
+            self.issue_tree.setUpdatesEnabled(True)
+
+        has_actionable = len(result.issues) > 0
+        self.repair_btn.setEnabled(has_actionable)
+        self.select_all_btn.setEnabled(has_actionable)
+        self.unselect_all_btn.setEnabled(has_actionable)
+        if not result.issues:
+            self.progress_label.setText("太棒了！所有資料庫紀錄之本機檔案皆完整無缺且未遭修改。")
+        else:
+            self.progress_label.setText("請勾選要補抓或另存原始檔的項目後，點擊「開始補齊缺檔 / 另存原始檔」。")
+
+    def _set_all_checks(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for idx in range(self.issue_tree.topLevelItemCount()):
+            item = self.issue_tree.topLevelItem(idx)
+            if not checked:
+                item.setCheckState(0, state)
+            else:
+                issue = item.data(0, Qt.ItemDataRole.UserRole)
+                is_actionable = isinstance(issue, oa.IntegrityIssue) and issue.status in (
+                    "missing",
+                    "modified",
+                )
+                item.setCheckState(0, Qt.CheckState.Checked if is_actionable else Qt.CheckState.Unchecked)
+
+    def _collect_checked_issues(self) -> list[oa.IntegrityIssue]:
+        selected: list[oa.IntegrityIssue] = []
+        for idx in range(self.issue_tree.topLevelItemCount()):
+            item = self.issue_tree.topLevelItem(idx)
+            if item.checkState(0) == Qt.CheckState.Checked:
+                issue = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(issue, oa.IntegrityIssue):
+                    selected.append(issue)
+        return selected
+
+    def _start_repair(self) -> None:
+        if self.worker and self.worker.isRunning():
+            return
+        selected = self._collect_checked_issues()
+        if not selected:
+            QMessageBox.information(self, "提示", "請至少勾選一筆要補齊或另存原始檔的項目。")
+            return
+
+        self.repair_btn.setEnabled(False)
+        self.reaudit_btn.setEnabled(False)
+        self.select_all_btn.setEnabled(False)
+        self.unselect_all_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.progress_label.setText(f"正在連線 Classic Outlook 搜尋原信件（共 {len(selected)} 項）...")
+
+        self.worker = RepairWorker(issues=selected, account_email=self.account_email)
+        self.worker.progress_updated.connect(self._on_repair_progress)
+        self.worker.finished_repair.connect(self._on_repair_finished)
+        self.worker.start()
+
+    def _stop_repair(self) -> None:
+        stopped = False
+        if self.audit_worker and self.audit_worker.isRunning():
+            self.audit_worker.request_cancel()
+            stopped = True
+        if self.worker and self.worker.isRunning():
+            self.worker.request_cancel()
+            stopped = True
+        if stopped:
+            self.stop_btn.setEnabled(False)
+            self.progress_label.setText("正在停止作業...")
+
+    def _on_repair_progress(self, stats: dict, current_subject: str) -> None:
+        short_subj = (current_subject[:40] + "...") if len(current_subject) > 40 else current_subject
+        self.progress_label.setText(
+            f"搜尋信箱中（已查 {stats.get('checked_mails', 0)} 封）｜"
+            f"已補缺檔 {stats.get('restored_missing', 0)}、已另存原始檔 {stats.get('saved_original_backups', 0)}｜{short_subj}"
+        )
+
+    def _on_repair_finished(self, stats: dict, error_msg: str) -> None:
+        self.stop_btn.setEnabled(False)
+        self.reaudit_btn.setEnabled(True)
+        self.run_audit()
+        if self.on_repaired is not None:
+            self.on_repaired()
+
+        if error_msg:
+            self.progress_label.setText(f"補齊失敗：{error_msg}")
+            QMessageBox.warning(self, "補齊作業失敗", error_msg)
+            return
+
+        summary = (
+            f"補齊作業完成：\n"
+            f"• 補齊缺檔：{stats.get('restored_missing', 0)} 筆\n"
+            f"• 另存原始檔（_原始檔）：{stats.get('saved_original_backups', 0)} 筆\n"
+            f"• 已有相同備份略過：{stats.get('skipped_existing_backup', 0)} 筆\n"
+            f"• Outlook 找不到原信件：{stats.get('not_found', 0)} 筆\n"
+            f"• 錯誤：{stats.get('errors', 0)} 筆"
+        )
+        self.progress_label.setText(summary.replace("\n", " ｜ "))
+        QMessageBox.information(self, "補齊完成", summary)
+
+    def closeEvent(self, event) -> None:
+        if self.audit_worker and self.audit_worker.isRunning():
+            self.audit_worker.request_cancel()
+            self.audit_worker.wait(5000)
+        if self.worker and self.worker.isRunning():
+            self.worker.request_cancel()
+            self.worker.wait(5000)
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Outlook 附件自動分類歸檔工具主視窗。"""
 
@@ -604,6 +989,7 @@ class MainWindow(QMainWindow):
         self.rules: list[oa.ClassificationRule] = [] # type: ignore
         self._report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
         self._filtered_report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
+        self._last_history_sig: tuple[int, str] | None = None
         self._syncing_rule_form = False
         self._force_quit = False
         self._tray_notified = False
@@ -1019,6 +1405,8 @@ class MainWindow(QMainWindow):
 
         refresh_btn = QPushButton("↻ 重新整理")
         refresh_btn.clicked.connect(self._load_history_table)
+        check_integrity_btn = QPushButton("🔍 檢查缺檔 / 變更")
+        check_integrity_btn.clicked.connect(self._open_integrity_dialog)
         export_btn = QPushButton("📤 匯出 CSV")
         export_btn.clicked.connect(self._export_history_csv)
         reset_db_btn = QPushButton("🗑 清空防重複紀錄")
@@ -1028,6 +1416,7 @@ class MainWindow(QMainWindow):
         row1.addWidget(today_btn)
         row1.addWidget(now_btn)
         row1.addWidget(refresh_btn)
+        row1.addWidget(check_integrity_btn)
         row1.addWidget(export_btn)
         row1.addWidget(reset_db_btn)
         filter_layout.addLayout(row1)
@@ -1370,13 +1759,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _load_history_table(self) -> None:
         rows: list[tuple[str, str, str]] = []
+        sig: tuple[int, str] = (0, "")
         if oa.STATE_DB_PATH.exists():
             store = oa.StateStore(oa.STATE_DB_PATH)
             try:
+                sig = store.get_downloaded_signature()
                 rows = store.list_downloaded_attachments(limit=5000)
             finally:
                 store.close()
 
+        self._last_history_sig = sig
         self._report_records = oa.build_archive_report_records(rows)
         self._refresh_vendor_filter_options()
         self._render_history_report()
@@ -1394,8 +1786,20 @@ class MainWindow(QMainWindow):
         self.history_vendor_combo.blockSignals(False)
 
     def _on_history_search_triggered(self, *_args) -> None:
-        """關鍵字搜尋前先自動重新讀取 state.db，確保納入背景排程新增的歸檔紀錄。"""
-        self._load_history_table()
+        """關鍵字搜尋前先快速比對資料庫是否有變動，有新紀錄時自動重新整理。"""
+        if oa.STATE_DB_PATH.exists():
+            store = oa.StateStore(oa.STATE_DB_PATH)
+            try:
+                sig = store.get_downloaded_signature()
+            finally:
+                store.close()
+            if sig != self._last_history_sig:
+                self._load_history_table()
+                return
+        elif self._last_history_sig not in (None, (0, "")):
+            self._load_history_table()
+            return
+        self._render_history_report()
 
     def _insert_quick_search(self, date_token: str) -> None:
         parsed = oa.parse_unified_report_query(self.history_search_edit.text(), tolerance_minutes=5)
@@ -1427,73 +1831,77 @@ class MainWindow(QMainWindow):
         self._filtered_report_records = filtered
         grouped = oa.group_report_by_vendor_date(filtered)
 
-        self.history_tree.clear()
-        total_batches = 0
-        bold_font = QFont(self.history_tree.font())
-        bold_font.setBold(True)
+        self.history_tree.setUpdatesEnabled(False)
+        try:
+            self.history_tree.clear()
+            total_batches = 0
+            bold_font = QFont(self.history_tree.font())
+            bold_font.setBold(True)
 
-        for vendor_name, batches in grouped:
-            vendor_file_count = sum(len(items) for _, _, items in batches)
-            total_batches += len(batches)
-            vendor_dir = str(Path(batches[0][2][0].saved_path).parent.parent) if batches else ""
+            for vendor_name, batches in grouped:
+                vendor_file_count = sum(len(items) for _, _, items in batches)
+                total_batches += len(batches)
+                vendor_dir = str(Path(batches[0][2][0].saved_path).parent.parent) if batches else ""
 
-            vendor_item = QTreeWidgetItem(
-                [
-                    f"📁 {vendor_name}",
-                    "",
-                    "",
-                    f"共 {len(batches)} 批 / {vendor_file_count} 檔",
-                    vendor_dir,
-                ]
-            )
-            vendor_item.setFont(0, bold_font)
-            vendor_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "vendor", "path": vendor_dir})
-
-            for batch_label, batch_dt, items in batches:
-                dt_display = batch_dt.strftime("%Y-%m-%d %H:%M") if batch_dt else batch_label
-                batch_dir = str(Path(items[0].saved_path).parent)
-                html_candidate = Path(batch_dir) / oa.EMAIL_HTML_FILENAME
-                batch_prefix = "🕒" if not html_candidate.exists() else "✉"
-
-                batch_item = QTreeWidgetItem(
+                vendor_item = QTreeWidgetItem(
                     [
-                        f"{batch_prefix} {batch_label}",
+                        f"📁 {vendor_name}",
                         "",
-                        dt_display,
-                        f"{len(items)} 檔",
-                        batch_dir,
+                        "",
+                        f"共 {len(batches)} 批 / {vendor_file_count} 檔",
+                        vendor_dir,
                     ]
                 )
-                batch_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "batch", "path": batch_dir})
+                vendor_item.setFont(0, bold_font)
+                vendor_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "vendor", "path": vendor_dir})
 
-                for rec in items:
-                    rec_dt_str = rec.received_dt.strftime("%Y-%m-%d %H:%M") if rec.received_dt else rec.batch_label
-                    archived_str = rec.archived_at.replace("T", " ")
-                    file_path_obj = Path(rec.filename)
-                    file_item = QTreeWidgetItem(
+                for batch_label, batch_dt, items in batches:
+                    dt_display = batch_dt.strftime("%Y-%m-%d %H:%M") if batch_dt else batch_label
+                    batch_dir = str(Path(items[0].saved_path).parent)
+                    html_candidate = Path(batch_dir) / oa.EMAIL_HTML_FILENAME
+                    batch_prefix = "🕒" if not html_candidate.exists() else "✉"
+
+                    batch_item = QTreeWidgetItem(
                         [
-                            file_path_obj.stem,
-                            file_path_obj.suffix,
-                            rec_dt_str,
-                            archived_str,
-                            rec.saved_path,
+                            f"{batch_prefix} {batch_label}",
+                            "",
+                            dt_display,
+                            f"{len(items)} 檔",
+                            batch_dir,
                         ]
                     )
-                    file_item.setData(
-                        0,
-                        Qt.ItemDataRole.UserRole,
-                        {"type": "file", "path": rec.saved_path, "filename": rec.filename, "stem": file_path_obj.stem},
-                    )
-                    batch_item.addChild(file_item)
+                    batch_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "batch", "path": batch_dir})
 
-                vendor_item.addChild(batch_item)
+                    for rec in items:
+                        rec_dt_str = rec.received_dt.strftime("%Y-%m-%d %H:%M") if rec.received_dt else rec.batch_label
+                        archived_str = rec.archived_at.replace("T", " ")
+                        file_path_obj = Path(rec.filename)
+                        file_item = QTreeWidgetItem(
+                            [
+                                file_path_obj.stem,
+                                file_path_obj.suffix,
+                                rec_dt_str,
+                                archived_str,
+                                rec.saved_path,
+                            ]
+                        )
+                        file_item.setData(
+                            0,
+                            Qt.ItemDataRole.UserRole,
+                            {"type": "file", "path": rec.saved_path, "filename": rec.filename, "stem": file_path_obj.stem},
+                        )
+                        batch_item.addChild(file_item)
 
-            self.history_tree.addTopLevelItem(vendor_item)
-            has_active_filter = bool(self.history_search_edit.text().strip() or vendor is not None)
-            if has_active_filter:
-                vendor_item.setExpanded(True)
-                for b_idx in range(min(vendor_item.childCount(), 5)):
-                    vendor_item.child(b_idx).setExpanded(True)
+                    vendor_item.addChild(batch_item)
+
+                self.history_tree.addTopLevelItem(vendor_item)
+                has_active_filter = bool(self.history_search_edit.text().strip() or vendor is not None)
+                if has_active_filter:
+                    vendor_item.setExpanded(True)
+                    for b_idx in range(min(vendor_item.childCount(), 5)):
+                        vendor_item.child(b_idx).setExpanded(True)
+        finally:
+            self.history_tree.setUpdatesEnabled(True)
 
         self.history_summary_label.setText(
             f"報表統計：{len(grouped)} 家廠商 ｜ {total_batches} 筆時間批次 ｜ {len(filtered)} 個檔案"
@@ -1664,6 +2072,18 @@ class MainWindow(QMainWindow):
             store.close()
         self._load_history_table()
         QMessageBox.information(self, "完成", "已清空防重複紀錄。")
+
+    def _open_integrity_dialog(self) -> None:
+        if self.worker and self.worker.isRunning():
+            QMessageBox.warning(self, "請稍候", "正在執行歸檔作業，請稍後再進行缺檔與變更檢查。")
+            return
+        account = self.account_edit.text().strip() or None
+        dialog = IntegrityCheckDialog(
+            account_email=account,
+            on_repaired=self._load_history_table,
+            parent=self,
+        )
+        dialog.exec()
 
     def closeEvent(self, event) -> None:
         self._save_app_config()

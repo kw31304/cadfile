@@ -10,6 +10,7 @@ import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import hashlib
 import html
 import json
 import logging
@@ -28,7 +29,7 @@ from urllib.parse import quote
 # ==============================================================================
 # 可調參數設定區（依實際需求調整）
 # ==============================================================================
-APP_VERSION = "V1.3"
+APP_VERSION = "V1.3.1"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
@@ -556,6 +557,30 @@ def resolve_unique_path(
     return candidate
 
 
+def resolve_original_backup_path(original_path: Path) -> Path:
+    """為已變更檔案產生不覆蓋現有內容的「_原始檔」備份路徑。"""
+    stem = original_path.stem
+    suffix = original_path.suffix
+    candidate = original_path.parent / f"{stem}_原始檔{suffix}"
+    counter = 1
+    while candidate.exists():
+        candidate = original_path.parent / f"{stem}_原始檔_{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """計算本機檔案的 SHA-256 十六進位指紋。"""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def should_skip_attachment(
     filename: str,
     size_bytes: int,
@@ -591,6 +616,49 @@ def should_skip_attachment(
     return False, ""
 
 
+@dataclass(frozen=True)
+class TrackedAttachment:
+    """資料庫中記錄的已歸檔附件明細。"""
+
+    message_key: str
+    attachment_key: str
+    saved_path: str
+    target_folder: str
+    processed_at: str
+    file_size: int | None = None
+    sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class IntegrityIssue:
+    """比對資料庫與本機檔案後的單筆異常（缺檔或內容變更）。"""
+
+    status: str  # "missing" | "modified" | "modified_backed_up"
+    message_key: str
+    attachment_key: str
+    saved_path: str
+    target_folder: str
+    processed_at: str
+    expected_size: int | None
+    expected_sha256: str | None
+    actual_size: int | None
+    actual_sha256: str | None
+    existing_backup_path: str | None = None
+
+
+@dataclass(frozen=True)
+class IntegrityAuditResult:
+    """整體資料庫與磁碟檔案指紋比對結果摘要。"""
+
+    total_records: int
+    ok_count: int
+    backfilled_count: int
+    missing_count: int
+    modified_count: int
+    backed_up_count: int
+    issues: tuple[IntegrityIssue, ...]
+
+
 class StateStore:
     """使用 SQLite 儲存已檢查郵件與已下載附件紀錄，避免重複下載。"""
 
@@ -610,10 +678,20 @@ class StateStore:
                     saved_path TEXT NOT NULL,
                     target_folder TEXT NOT NULL,
                     processed_at TEXT NOT NULL,
+                    file_size INTEGER,
+                    sha256 TEXT,
                     PRIMARY KEY (message_key, attachment_key)
                 )
                 """
             )
+            existing_cols = {
+                str(row[1]).lower()
+                for row in self._conn.execute("PRAGMA table_info(processed_attachments)").fetchall()
+            }
+            if "file_size" not in existing_cols:
+                self._conn.execute("ALTER TABLE processed_attachments ADD COLUMN file_size INTEGER")
+            if "sha256" not in existing_cols:
+                self._conn.execute("ALTER TABLE processed_attachments ADD COLUMN sha256 TEXT")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS checked_messages (
@@ -659,17 +737,86 @@ class StateStore:
         attachment_key: str,
         saved_path: Path,
         target_folder: str,
+        *,
+        file_size: int | None = None,
+        sha256: str | None = None,
     ) -> None:
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self._conn:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO processed_attachments
-                    (message_key, attachment_key, saved_path, target_folder, processed_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (message_key, attachment_key, saved_path, target_folder, processed_at, file_size, sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (message_key, attachment_key, str(saved_path), target_folder, now_iso),
+                (message_key, attachment_key, str(saved_path), target_folder, now_iso, file_size, sha256),
             )
+
+    def update_attachment_fingerprint(
+        self,
+        message_key: str,
+        attachment_key: str,
+        file_size: int,
+        sha256: str,
+    ) -> None:
+        """補齊舊版資料庫尚未記錄的檔案大小與 SHA-256 指紋。"""
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE processed_attachments
+                SET file_size = ?, sha256 = ?
+                WHERE message_key = ? AND attachment_key = ?
+                """,
+                (file_size, sha256, message_key, attachment_key),
+            )
+
+    def update_attachment_fingerprints_batch(
+        self,
+        items: Sequence[tuple[int, str, str, str]],
+    ) -> None:
+        """批次寫入 (file_size, sha256, message_key, attachment_key)，大幅降低大量檔案寫入耗時。"""
+        if not items:
+            return
+        with self._conn:
+            self._conn.executemany(
+                """
+                UPDATE processed_attachments
+                SET file_size = ?, sha256 = ?
+                WHERE message_key = ? AND attachment_key = ?
+                """,
+                items,
+            )
+
+    def get_downloaded_signature(self) -> tuple[int, str]:
+        """快速回傳資料庫歸檔筆數與最新時間戳記，用於判斷報表是否需要重讀。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(processed_at), '') FROM processed_attachments"
+        ).fetchone()
+        return (int(row[0]), str(row[1])) if row else (0, "")
+
+    def list_tracked_attachments(self, limit: int = 50000) -> list[TrackedAttachment]:
+        """由新到舊回傳資料庫內已追蹤附件與指紋資訊。"""
+        rows = self._conn.execute(
+            """
+            SELECT message_key, attachment_key, saved_path, target_folder, processed_at, file_size, sha256
+            FROM processed_attachments
+            ORDER BY processed_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            TrackedAttachment(
+                message_key=str(r[0]),
+                attachment_key=str(r[1]),
+                saved_path=str(r[2]),
+                target_folder=str(r[3]),
+                processed_at=str(r[4]),
+                file_size=int(r[5]) if r[5] is not None else None,
+                sha256=str(r[6]) if r[6] else None,
+            )
+            for r in rows
+        ]
 
     def list_downloaded_attachments(self, limit: int = 500) -> list[tuple[str, str, str]]:
         """依時間由新到舊回傳已下載附件清單 (processed_at, target_folder, saved_path)。"""
@@ -1672,11 +1819,15 @@ def process_mailbox(
                 else:
                     dest_dir.mkdir(parents=True, exist_ok=True)
                     att.SaveAsFile(str(dest_path.resolve()))
+                    saved_size = dest_path.stat().st_size if dest_path.exists() else None
+                    saved_hash = compute_file_sha256(dest_path) if dest_path.exists() else None
                     state_store.mark_attachment_downloaded(
                         message_key,
                         attachment_key,
                         dest_path,
                         target_folder,
+                        file_size=saved_size,
+                        sha256=saved_hash,
                     )
                     logger.info(
                         "已儲存附件：%s（信件：'%s' | 寄件人：%s <%s> | 命中：%s）",
@@ -1732,6 +1883,343 @@ def process_mailbox(
             logger.exception("處理單封信件時發生錯誤：%s", exc)
             if progress_callback:
                 progress_callback(dict(stats), "處理錯誤")
+
+    return stats
+
+
+def _find_existing_original_backup(
+    original_path: Path,
+    expected_sha256: str,
+    expected_size: int | None = None,
+) -> Path | None:
+    """檢查同目錄是否已存在與資料庫原始雜湊相符的「_原始檔」備份。"""
+    parent = original_path.parent
+    if not parent.exists():
+        return None
+    prefix = f"{original_path.stem}_原始檔"
+    target_suffix = original_path.suffix.lower()
+    try:
+        for candidate in sorted(parent.iterdir()):
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.lower() != target_suffix:
+                continue
+            if not candidate.stem.startswith(prefix):
+                continue
+            try:
+                if expected_size is not None and candidate.stat().st_size != expected_size:
+                    continue
+                if compute_file_sha256(candidate) == expected_sha256:
+                    return candidate
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return None
+
+
+def inspect_archived_files(
+    state_store: StateStore,
+    *,
+    backfill_legacy: bool = True,
+    limit: int = 50000,
+    cancel_requested: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> IntegrityAuditResult:
+    """比對 state.db 與磁碟上已歸檔檔案，偵測缺檔、內容變更與補齊舊紀錄指紋。"""
+    tracked = state_store.list_tracked_attachments(limit=limit)
+    total = len(tracked)
+    ok_count = 0
+    backfilled_count = 0
+    missing_count = 0
+    modified_count = 0
+    backed_up_count = 0
+    issues: list[IntegrityIssue] = []
+    pending_backfill: list[tuple[int, str, str, str]] = []
+
+    for idx, rec in enumerate(tracked, start=1):
+        if cancel_requested and cancel_requested():
+            break
+
+        saved = Path(rec.saved_path)
+        if progress_callback and (idx == 1 or idx % 50 == 0 or idx == total):
+            progress_callback(idx, total, saved.name)
+
+        if not saved.exists() or not saved.is_file():
+            missing_count += 1
+            issues.append(
+                IntegrityIssue(
+                    status="missing",
+                    message_key=rec.message_key,
+                    attachment_key=rec.attachment_key,
+                    saved_path=rec.saved_path,
+                    target_folder=rec.target_folder,
+                    processed_at=rec.processed_at,
+                    expected_size=rec.file_size,
+                    expected_sha256=rec.sha256,
+                    actual_size=None,
+                    actual_sha256=None,
+                )
+            )
+            continue
+
+        actual_size = saved.stat().st_size
+
+        if not rec.sha256:
+            if backfill_legacy:
+                actual_hash = compute_file_sha256(saved)
+                pending_backfill.append(
+                    (actual_size, actual_hash, rec.message_key, rec.attachment_key)
+                )
+                backfilled_count += 1
+                if len(pending_backfill) >= 500:
+                    state_store.update_attachment_fingerprints_batch(pending_backfill)
+                    pending_backfill.clear()
+            else:
+                ok_count += 1
+            continue
+
+        # 檔案大小不同時直接判定已變更，無須讀取完整檔案計算雜湊
+        if rec.file_size is not None and actual_size != rec.file_size:
+            actual_hash: str | None = None
+        else:
+            actual_hash = compute_file_sha256(saved)
+            if actual_hash == rec.sha256:
+                ok_count += 1
+                continue
+
+        existing_backup = _find_existing_original_backup(saved, rec.sha256, rec.file_size)
+        if existing_backup is not None:
+            backed_up_count += 1
+            issues.append(
+                IntegrityIssue(
+                    status="modified_backed_up",
+                    message_key=rec.message_key,
+                    attachment_key=rec.attachment_key,
+                    saved_path=rec.saved_path,
+                    target_folder=rec.target_folder,
+                    processed_at=rec.processed_at,
+                    expected_size=rec.file_size,
+                    expected_sha256=rec.sha256,
+                    actual_size=actual_size,
+                    actual_sha256=actual_hash,
+                    existing_backup_path=str(existing_backup),
+                )
+            )
+        else:
+            modified_count += 1
+            issues.append(
+                IntegrityIssue(
+                    status="modified",
+                    message_key=rec.message_key,
+                    attachment_key=rec.attachment_key,
+                    saved_path=rec.saved_path,
+                    target_folder=rec.target_folder,
+                    processed_at=rec.processed_at,
+                    expected_size=rec.file_size,
+                    expected_sha256=rec.sha256,
+                    actual_size=actual_size,
+                    actual_sha256=actual_hash,
+                )
+            )
+
+    if pending_backfill:
+        state_store.update_attachment_fingerprints_batch(pending_backfill)
+
+    checked_total = (
+        ok_count + backfilled_count + missing_count + modified_count + backed_up_count
+    )
+    return IntegrityAuditResult(
+        total_records=checked_total,
+        ok_count=ok_count,
+        backfilled_count=backfilled_count,
+        missing_count=missing_count,
+        modified_count=modified_count,
+        backed_up_count=backed_up_count,
+        issues=tuple(issues),
+    )
+
+
+BACKUP_ATTACHMENT_MARKER = "#backup:"
+
+
+def build_backup_attachment_key(attachment_key: str, backup_filename: str) -> str:
+    """建立已變更檔案「_原始檔」備份在資料庫中的獨立鍵值。"""
+    base_key = attachment_key.split(BACKUP_ATTACHMENT_MARKER, 1)[0]
+    return f"{base_key}{BACKUP_ATTACHMENT_MARKER}{backup_filename}"
+
+
+def _parse_attachment_key(attachment_key: str) -> tuple[int | None, str, int | None]:
+    """解析 '{idx}:{raw_filename}:{att_size}' 格式（支援含 #backup: 後綴的鍵值）。"""
+    base_key = attachment_key.split(BACKUP_ATTACHMENT_MARKER, 1)[0]
+    if ":" not in base_key:
+        return None, base_key, None
+    first, rest = base_key.split(":", 1)
+    idx = int(first) if first.isdigit() else None
+    if ":" in rest:
+        raw_name, size_str = rest.rsplit(":", 1)
+        if size_str.isdigit():
+            return idx, raw_name, int(size_str)
+    return idx, rest, None
+
+
+def _find_matching_attachment(attachments: Any, attachment_key: str) -> Any | None:
+    """依 attachment_key 在郵件附件集合中定位原始附件物件。"""
+    att_count = int(getattr(attachments, "Count", 0))
+    if att_count <= 0:
+        return None
+    idx, raw_name, att_size = _parse_attachment_key(attachment_key)
+
+    def _att_info(pos: int) -> tuple[Any, str, int]:
+        obj = attachments.Item(pos)
+        name = str(getattr(obj, "FileName", "") or f"attachment_{pos}")
+        size = int(getattr(obj, "Size", 0) or 0)
+        return obj, name, size
+
+    if idx is not None and 1 <= idx <= att_count:
+        obj, name, size = _att_info(idx)
+        if name == raw_name and (att_size is None or size == att_size):
+            return obj
+
+    name_only_match: Any | None = None
+    for pos in range(1, att_count + 1):
+        obj, name, size = _att_info(pos)
+        if name == raw_name:
+            if att_size is None or size == att_size:
+                return obj
+            if name_only_match is None:
+                name_only_match = obj
+    return name_only_match
+
+
+def repair_archived_files(
+    folder: Any,
+    state_store: StateStore,
+    issues: Sequence[IntegrityIssue],
+    logger: logging.Logger,
+    *,
+    cancel_requested: Callable[[], bool] | None = None,
+    progress_callback: Callable[[dict[str, int], str], None] | None = None,
+) -> dict[str, int]:
+    """從 Outlook 信箱重新抓取缺檔（還原原路徑）與已變更檔案（另存 _原始檔）。"""
+    stats = {
+        "checked_mails": 0,
+        "restored_missing": 0,
+        "saved_original_backups": 0,
+        "skipped_existing_backup": 0,
+        "not_found": 0,
+        "errors": 0,
+    }
+    if not issues:
+        return stats
+
+    pending_by_msg: dict[str, list[IntegrityIssue]] = {}
+    for issue in issues:
+        pending_by_msg.setdefault(issue.message_key, []).append(issue)
+
+    items = folder.Items
+    try:
+        items.Sort("[ReceivedTime]", True)
+    except Exception as exc:
+        logger.warning("無法排序郵件列表（將依預設順序搜尋原信件）：%s", exc)
+
+    for item in items:
+        if not pending_by_msg:
+            break
+        if cancel_requested and cancel_requested():
+            logger.warning("使用者已要求停止補齊作業。")
+            break
+
+        try:
+            if getattr(item, "Class", None) != OL_MAIL:
+                continue
+
+            stats["checked_mails"] += 1
+            subject = str(getattr(item, "Subject", "") or "(無主旨)")
+            message_key = extract_message_key(item)
+            if message_key not in pending_by_msg:
+                if progress_callback and stats["checked_mails"] % 25 == 0:
+                    progress_callback(dict(stats), subject)
+                continue
+
+            mail_issues = sorted(
+                pending_by_msg.pop(message_key),
+                key=lambda x: 0 if x.status == "missing" else 1,
+            )
+            attachments = item.Attachments
+            for issue in mail_issues:
+                att = _find_matching_attachment(attachments, issue.attachment_key)
+                if att is None:
+                    stats["not_found"] += 1
+                    logger.warning(
+                        "在原信件 '%s' 中找不到對應附件 (%s)：%s",
+                        subject,
+                        issue.attachment_key,
+                        issue.saved_path,
+                    )
+                    continue
+
+                orig_path = Path(issue.saved_path)
+                if issue.status == "missing":
+                    dest_path = (
+                        resolve_unique_path(orig_path.parent, orig_path.name)
+                        if orig_path.exists()
+                        else orig_path
+                    )
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    att.SaveAsFile(str(dest_path.resolve()))
+                    saved_size = dest_path.stat().st_size if dest_path.exists() else None
+                    saved_hash = compute_file_sha256(dest_path) if dest_path.exists() else None
+                    state_store.mark_attachment_downloaded(
+                        issue.message_key,
+                        issue.attachment_key,
+                        dest_path,
+                        issue.target_folder,
+                        file_size=saved_size,
+                        sha256=saved_hash,
+                    )
+                    stats["restored_missing"] += 1
+                    logger.info("已補齊缺檔：%s（來源信件：'%s'）", dest_path, subject)
+                else:
+                    if issue.expected_sha256:
+                        existing = _find_existing_original_backup(
+                            orig_path, issue.expected_sha256, issue.expected_size
+                        )
+                        if existing is not None:
+                            stats["skipped_existing_backup"] += 1
+                            logger.info("已存在相同原始檔備份，略過：%s", existing)
+                            continue
+                    backup_path = resolve_original_backup_path(orig_path)
+                    backup_path.parent.mkdir(parents=True, exist_ok=True)
+                    att.SaveAsFile(str(backup_path.resolve()))
+                    backup_size = backup_path.stat().st_size if backup_path.exists() else None
+                    backup_hash = compute_file_sha256(backup_path) if backup_path.exists() else None
+                    backup_key = build_backup_attachment_key(issue.attachment_key, backup_path.name)
+                    state_store.mark_attachment_downloaded(
+                        issue.message_key,
+                        backup_key,
+                        backup_path,
+                        issue.target_folder,
+                        file_size=backup_size,
+                        sha256=backup_hash,
+                    )
+                    stats["saved_original_backups"] += 1
+                    logger.info(
+                        "已為變更檔案另存原始檔：%s（對應已修改檔案：%s）",
+                        backup_path,
+                        orig_path,
+                    )
+
+            if progress_callback:
+                progress_callback(dict(stats), subject)
+        except Exception as exc:
+            stats["errors"] += 1
+            logger.exception("補齊檔案時處理信件發生錯誤：%s", exc)
+
+    for remaining in pending_by_msg.values():
+        for issue in remaining:
+            stats["not_found"] += 1
+            logger.warning("Outlook 信箱中找不到原信件，無法補抓：%s", issue.saved_path)
 
     return stats
 
