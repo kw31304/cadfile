@@ -46,6 +46,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QStyle,
+    QSystemTrayIcon,
     QTabWidget,
     QTimeEdit,
     QTreeWidget,
@@ -603,6 +605,9 @@ class MainWindow(QMainWindow):
         self._report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
         self._filtered_report_records: list[oa.ArchiveReportRecord] = [] # type: ignore
         self._syncing_rule_form = False
+        self._force_quit = False
+        self._tray_notified = False
+        self.tray_icon: QSystemTrayIcon | None = None
 
         self.settings = QSettings("OutlookArchiver", "CADTool")
         saved_mode = str(self.settings.value("ui/theme_mode", "system"))
@@ -611,13 +616,87 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_theme()
+        self._setup_tray_icon(app_icon)
 
         app = QApplication.instance()
         if app is not None:
             app.styleHints().colorSchemeChanged.connect(self._on_system_color_scheme_changed)
+            app.commitDataRequest.connect(self._on_commit_data_request)
+            app.aboutToQuit.connect(self._cleanup_tray_icon)
 
         self._load_rules_into_editor()
         self._load_history_table()
+
+    def _setup_tray_icon(self, app_icon: QIcon) -> None:
+        """初始化系統匣圖示與右鍵常駐選單。"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        tray_icon = (
+            app_icon
+            if not app_icon.isNull()
+            else self.style().standardIcon(QStyle.StandardPixmap.SP_DesktopIcon)
+        )
+        tray = QSystemTrayIcon(tray_icon, self)
+        tray.setToolTip(f"Outlook 附件自動分類歸檔工具 {oa.APP_VERSION}")
+
+        tray_menu = QMenu(self)
+        show_action = tray_menu.addAction("開啟主視窗")
+        show_action.triggered.connect(self._restore_from_tray)
+        run_action = tray_menu.addAction("立即執行正式歸檔")
+        run_action.triggered.connect(self._trigger_run_from_tray)
+        open_dir_action = tray_menu.addAction("開啟歸檔根目錄")
+        open_dir_action.triggered.connect(self._open_output_dir)
+        tray_menu.addSeparator()
+        quit_action = tray_menu.addAction("結束程式")
+        quit_action.triggered.connect(self._quit_application)
+
+        tray.setContextMenu(tray_menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self.tray_icon = tray
+
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
+
+    def _cleanup_tray_icon(self) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+
+    def _on_commit_data_request(self, _manager) -> None:
+        self._force_quit = True
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+            QSystemTrayIcon.ActivationReason.Trigger,
+        ):
+            self._restore_from_tray()
+
+    def _trigger_run_from_tray(self) -> None:
+        if self.worker and self.worker.isRunning():
+            self._restore_from_tray()
+            return
+        self._start_run(dry_run=False)
+
+    def _quit_application(self) -> None:
+        self._force_quit = True
+        self._save_app_config()
+        if self.worker and self.worker.isRunning():
+            self.worker.request_cancel()
+            self.worker.wait(5000)
+        self._cleanup_tray_icon()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+        else:
+            self.close()
 
     def _resolve_effective_theme_name(self) -> str:
         if self.theme_mode in ("light", "dark"):
@@ -1123,11 +1202,32 @@ class MainWindow(QMainWindow):
 
         if error_msg:
             self.status_label.setText(f"執行失敗：{error_msg}")
-            QMessageBox.warning(self, "執行錯誤", error_msg)
+            if self.isVisible():
+                QMessageBox.warning(self, "執行錯誤", error_msg)
+            elif self.tray_icon is not None and self.tray_icon.isVisible():
+                self.tray_icon.showMessage(
+                    "歸檔執行失敗",
+                    error_msg,
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    4000,
+                )
         else:
-            self.status_label.setText(
+            summary_msg = (
                 f"完成：掃描 {stats.get('scanned_mails', 0)} 封，儲存 {stats.get('saved_attachments', 0)} 個附件"
             )
+            self.status_label.setText(summary_msg)
+            if (
+                not self.isVisible()
+                and self.tray_icon is not None
+                and self.tray_icon.isVisible()
+                and stats.get("saved_attachments", 0) > 0
+            ):
+                self.tray_icon.showMessage(
+                    f"Outlook 附件歸檔完成",
+                    summary_msg,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3000,
+                )
 
     # ------------------------------------------------------------------
     # 規則編輯器邏輯
@@ -1551,9 +1651,27 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._save_app_config()
+        if (
+            not self._force_quit
+            and self.tray_icon is not None
+            and self.tray_icon.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_notified:
+                self._tray_notified = True
+                self.tray_icon.showMessage(
+                    f"Outlook 附件自動分類歸檔工具 {oa.APP_VERSION}",
+                    "主視窗已縮至系統列背景常駐；可點擊圖示重新開啟，或右鍵選擇「結束程式」。",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3000,
+                )
+            return
+
         if self.worker and self.worker.isRunning():
             self.worker.request_cancel()
             self.worker.wait(5000)
+        self._cleanup_tray_icon()
         super().closeEvent(event)
 
 

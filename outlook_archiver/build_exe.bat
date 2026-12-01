@@ -13,7 +13,7 @@ if not exist ".venv\Scripts\pyinstaller.exe" (
     --clean ^
     --onefile ^
     --windowed ^
-    --name "OutlookArchiver_V1.2" ^
+    --name "OutlookArchiver_V1.3" ^
     --icon "app_icon.ico" ^
     --add-data "app_icon.ico;." ^
     --version-file "version_info.txt" ^

@@ -28,7 +28,7 @@ from urllib.parse import quote
 # ==============================================================================
 # 可調參數設定區（依實際需求調整）
 # ==============================================================================
-APP_VERSION = "V1.2"
+APP_VERSION = "V1.3"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)

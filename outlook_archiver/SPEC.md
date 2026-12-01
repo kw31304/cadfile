@@ -102,14 +102,16 @@ d:\圖檔\CAD\
 
 ---
 
-## 6. Windows 自動排程與可攜式共享設計（V1.2）
+## 6. Windows 自動排程與可攜式共享設計（V1.2 / V1.3）
 
+- **GUI 系統列常駐（V1.3）**：
+  - 主視窗支援 `QSystemTrayIcon`，點擊關閉 (`X`) 時縮至系統列常駐，右鍵選單提供「開啟主視窗」、「立即執行正式歸檔」、「開啟歸檔根目錄」與「結束程式」。
 - **可攜式設定檔 (`config.json`)**：
   - 程式於 `BASE_DIR / "config.json"` 讀寫個人執行參數（`output_root_dir`、`days_back`、`target_account_email`、`target_folder_name`），並自 Git 版控排除，使多位使用者可共用同一份程式而互不干擾。
   - **預設輸出目錄**：若執行路徑位於 `d:\圖檔\CAD\outlook_archiver\`（既有工作環境），自動維持預設輸出至 `d:\圖檔\CAD`；其他新安裝 / 同事環境預設輸出至 `BASE_DIR / "歸檔圖檔"`。
   - **自動範本建立**：若 `rules.md` 尚不存在，啟動時自動建立入門範本；發布壓縮檔內附 `rules.example.md`（轉換為初始 `rules.md`）與 `README.md`。
 - **CLI 與排程啟動模式**：
-  - `OutlookArchiver_V1.2.exe --auto`：無聲背景執行歸檔（讀取 `config.json` 與 `rules.md`），不開啟 GUI 視窗，供 Windows 工作排程器呼叫。
+  - `OutlookArchiver_V1.3.exe --auto`：無聲背景執行歸檔（讀取 `config.json` 與 `rules.md`），不開啟 GUI 視窗，供 Windows 工作排程器呼叫。
   - `GUI 內建「⏰ 自動排程」對話框`：可一鍵註冊、更新或移除 `OutlookAttachmentArchiver` 排程任務（預設每日 `08:30` 起每 `30` 分鐘執行）。
   - 原始碼直譯環境仍可使用 `run_archiver.bat` 呼叫 `outlook_archiver.py`。
 - **Windows 工作排程器（Task Scheduler）設定注意事項**：

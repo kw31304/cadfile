@@ -1,6 +1,6 @@
-# Outlook 附件自動分類歸檔工具（V1.2）
+# Outlook 附件自動分類歸檔工具（V1.3）
 
-專為 **Windows 桌面版 Classic Outlook** 設計的附件自動分類與歸檔工具。可依設定規則自動將來信附件下載並分類至指定廠商資料夾，支援日期時間子資料夾、信件內容 `.html` 紀錄、防重複下載，以及一鍵建立 Windows 自動排程。
+專為 **Windows 桌面版 Classic Outlook** 設計的附件自動分類與歸檔工具。可依設定規則自動將來信附件下載並分類至指定廠商資料夾，支援日期時間子資料夾、信件內容 `.html` 紀錄、防重複下載、系統列常駐，以及一鍵建立 Windows 自動排程。
 
 ---
 
@@ -9,16 +9,16 @@
 - **作業系統**：Windows 10 / Windows 11
 - **郵件軟體**：Microsoft **Classic Outlook**（傳統桌面版 `OUTLOOK.EXE`）
   > ⚠️ 不支援 Windows「新版 Outlook（Outlook new / `olk.exe`）」，因新版不提供本機 COM 自動化介面。
-- **獨立執行版**：直接使用 `OutlookArchiver_V1.2.exe`，**無須安裝 Python**。
+- **獨立執行版**：直接使用 `OutlookArchiver_V1.3.exe`，**無須安裝 Python**。
 
 ---
 
 ## 快速開始（同事首次使用）
 
-1. 下載並解壓縮 `OutlookArchiver_V1.2.zip` 至任意本機資料夾（例如 `D:\OutlookArchiver\`）。
+1. 下載並解壓縮 `OutlookArchiver_V1.3.zip` 至任意本機資料夾（例如 `D:\OutlookArchiver\`）。
    > 建議保留解壓後的完整資料夾，程式會在同目錄下建立 `config.json`、`state.db` 與 `logs\`。
 2. 確認 **Classic Outlook** 已登入並可正常收信（若未開啟，程式亦會嘗試自動啟動）。
-3. 雙擊開啟 **`OutlookArchiver_V1.2.exe`**。
+3. 雙擊開啟 **`OutlookArchiver_V1.3.exe`**。
 4. **設定執行參數**（會自動儲存至同目錄 `config.json`）：
    - **輸出根目錄**：預設為程式旁的 `歸檔圖檔\`，可按「瀏覽...」改成您習慣的資料夾（例如 `D:\圖檔\`）。
    - **掃描最近天數**：預設 `7` 天（設為 `0` 表示不限天數）。
@@ -29,12 +29,14 @@
 
 ---
 
-## 設定背景自動排程
+## 系統列常駐與背景自動排程
 
-1. 在主畫面點擊 **「⏰ 自動排程」** 按鈕。
-2. 設定每日開始時間與重複間隔（預設 `08:30` 起每 `30` 分鐘一次）。
-3. 點擊 **「建立 / 更新排程」** 即可完成註冊（工作名稱：`OutlookAttachmentArchiver`）。
-4. 排程會以無聲背景模式呼叫 `OutlookArchiver_V1.2.exe --auto`，並依 `config.json` 與 `rules.md` 自動執行歸檔。
+- **系統列常駐**：點擊視窗右上角 `X` 關閉時，程式會自動縮至 Windows 右下角系統列常駐；點擊系統列圖示即可還原主視窗，右鍵選單可快速執行歸檔、開啟歸檔根目錄或 **結束程式**。
+- **設定背景自動排程**：
+  1. 在主畫面點擊 **「⏰ 自動排程」** 按鈕。
+  2. 設定每日開始時間與重複間隔（預設 `08:30` 起每 `30` 分鐘一次）。
+  3. 點擊 **「建立 / 更新排程」** 即可完成註冊（工作名稱：`OutlookAttachmentArchiver`）。
+  4. 排程會以無聲背景模式呼叫 `OutlookArchiver_V1.3.exe --auto`，並依 `config.json` 與 `rules.md` 自動執行歸檔。
 
 > 若之後搬移了程式資料夾，請重新開啟程式並進入「⏰ 自動排程」點擊一次「建立 / 更新排程」，以更新排程指向的新路徑。
 
@@ -44,7 +46,7 @@
 
 | 檔案 / 資料夾 | 說明 |
 |---|---|
-| `OutlookArchiver_V1.2.exe` | 主程式（圖形介面，亦支援 `--auto` 靜默排程與 `--cli-dry-run` 測試） |
+| `OutlookArchiver_V1.3.exe` | 主程式（圖形介面含系統列常駐，亦支援 `--auto` 靜默排程與 `--cli-dry-run` 測試） |
 | `rules.md` | 分類規則設定檔（首次啟動若不存在會自動建立範本） |
 | `config.json` | 個人執行參數（輸出根目錄、掃描天數、目標信箱），由 GUI 自動儲存 |
 | `state.db` | 防重複下載 SQLite 資料庫，確保排程不會重複抓檔 |
@@ -63,4 +65,4 @@
   cd outlook_archiver
   run_gui.bat
   ```
-  重新打包 V1.2 EXE 請執行 `build_exe.bat`。
+  重新打包 V1.3 EXE 請執行 `build_exe.bat`。
