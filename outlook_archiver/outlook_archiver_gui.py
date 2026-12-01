@@ -671,6 +671,9 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if hasattr(self, "tabs") and hasattr(self, "_history_tab"):
+            if self.tabs.currentWidget() is self._history_tab:
+                self._load_history_table()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -782,10 +785,18 @@ class MainWindow(QMainWindow):
 
         # 分頁容器
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_runner_tab(), "執行與監控")
-        self.tabs.addTab(self._build_rules_tab(), "分類規則設定 (rules.md)")
-        self.tabs.addTab(self._build_history_tab(), "已歸檔報表")
+        self._runner_tab = self._build_runner_tab()
+        self._rules_tab = self._build_rules_tab()
+        self._history_tab = self._build_history_tab()
+        self.tabs.addTab(self._runner_tab, "執行與監控")
+        self.tabs.addTab(self._rules_tab, "分類規則設定 (rules.md)")
+        self.tabs.addTab(self._history_tab, "已歸檔報表")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root_layout.addWidget(self.tabs)
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self.tabs.widget(index) is self._history_tab:
+            self._load_history_table()
 
     # ------------------------------------------------------------------
     # Tab 1: 執行與監控
@@ -997,7 +1008,8 @@ class MainWindow(QMainWindow):
         self.history_search_edit.setPlaceholderText(
             "輸入關鍵字或數字日期時間（例：4070、10220240、10221440、單井 11200345）..."
         )
-        self.history_search_edit.textChanged.connect(self._render_history_report)
+        self.history_search_edit.textChanged.connect(self._on_history_search_triggered)
+        self.history_search_edit.returnPressed.connect(self._on_history_search_triggered)
         row1.addWidget(self.history_search_edit, stretch=1)
 
         today_btn = QPushButton("今天")
@@ -1380,6 +1392,10 @@ class MainWindow(QMainWindow):
         idx = self.history_vendor_combo.findData(current_vendor)
         self.history_vendor_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.history_vendor_combo.blockSignals(False)
+
+    def _on_history_search_triggered(self, *_args) -> None:
+        """關鍵字搜尋前先自動重新讀取 state.db，確保納入背景排程新增的歸檔紀錄。"""
+        self._load_history_table()
 
     def _insert_quick_search(self, date_token: str) -> None:
         parsed = oa.parse_unified_report_query(self.history_search_edit.text(), tolerance_minutes=5)
