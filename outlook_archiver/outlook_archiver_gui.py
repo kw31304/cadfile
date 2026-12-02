@@ -136,7 +136,7 @@ class ArchiveWorker(QThread):
 
         pythoncom.CoInitialize()
         qt_handler = QtLogHandler(lambda lvl, msg: self.log_received.emit(lvl, msg))
-        logger = oa.setup_logging(oa.LOG_FILE_PATH, verbose=False, extra_handlers=[qt_handler])
+        logger = oa.setup_logging(verbose=False, extra_handlers=[qt_handler], source="manual_gui")
 
         stats = {
             "scanned_mails": 0,
@@ -253,7 +253,7 @@ class RepairWorker(QThread):
         import pythoncom  # type: ignore
 
         pythoncom.CoInitialize()
-        logger = oa.setup_logging(oa.LOG_FILE_PATH, verbose=False)
+        logger = oa.setup_logging(verbose=False, source="manual_repair")
         stats = {
             "checked_mails": 0,
             "restored_missing": 0,
@@ -2264,8 +2264,9 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _open_log_file(self) -> None:
-        if oa.LOG_FILE_PATH.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(oa.LOG_FILE_PATH)))
+        log_target = oa.get_latest_log_path(oa.LOG_DIR)
+        if log_target is not None and log_target.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_target)))
         else:
             QMessageBox.information(self, "提示", "尚未產生日誌檔案。")
 
@@ -2991,9 +2992,9 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     if "--auto" in sys.argv:
-        return oa.main([])
+        return oa.main(["--source", "schedule"])
     if "--cli-dry-run" in sys.argv:
-        return oa.main(["--dry-run", "--limit", "5"])
+        return oa.main(["--dry-run", "--limit", "5", "--source", "manual"])
 
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(

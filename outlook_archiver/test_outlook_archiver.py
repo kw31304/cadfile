@@ -846,6 +846,75 @@ class TestOutlookArchiver(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_daily_log_rotation_retention_and_source_tags(self) -> None:
+        from datetime import date
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            ref_today = date(2026, 12, 2)
+
+            # 建立連續 20 天的日誌，應僅保留最近 15 天（2026-11-18 ~ 2026-12-02）
+            for offset in range(20):
+                day = ref_today - timedelta(days=offset)
+                (log_dir / f"archiver_{day.strftime('%Y-%m-%d')}.log").write_text(
+                    f"day-{day}\n", encoding="utf-8"
+                )
+
+            removed = oa.cleanup_old_logs(log_dir, retention_days=15, today=ref_today)
+            self.assertEqual(len(removed), 5)
+            remaining = sorted(p.name for p in log_dir.glob("archiver_*.log"))
+            self.assertEqual(len(remaining), 15)
+            self.assertEqual(remaining[0], "archiver_2026-11-18.log")
+            self.assertEqual(remaining[-1], "archiver_2026-12-02.log")
+
+            # get_latest_log_path 測試：若今天尚未產生則回傳最新歷史日誌
+            today_real = oa.get_daily_log_path(log_dir)
+            if today_real.exists():
+                self.assertEqual(oa.get_latest_log_path(log_dir), today_real)
+                today_real.unlink()
+            latest = oa.get_latest_log_path(log_dir)
+            self.assertIsNotNone(latest)
+            assert latest is not None
+            expected_fallback = sorted(p.name for p in log_dir.glob("archiver_*.log"))[-1]
+            self.assertEqual(latest.name, expected_fallback)
+
+            # DailyLogFileHandler + 執行來源標籤測試
+            orig_log_dir = oa.LOG_DIR
+            oa.LOG_DIR = log_dir
+            try:
+                logger_sched = oa.setup_logging(source="schedule")
+                logger_sched.info("測試排程紀錄")
+                logger_man = oa.setup_logging(source="manual_gui")
+                logger_man.info("測試手動紀錄")
+                logger_rep = oa.setup_logging(source="manual_repair")
+                logger_rep.info("測試補檔紀錄")
+                for h in list(logger_rep.handlers):
+                    h.close()
+                logger_rep.handlers.clear()
+                logger_rep.filters.clear()
+            finally:
+                oa.LOG_DIR = orig_log_dir
+
+            today_file = oa.get_daily_log_path(log_dir)
+            self.assertTrue(today_file.exists())
+            content = today_file.read_text(encoding="utf-8")
+            self.assertIn("[INFO] [排程自動] 測試排程紀錄", content)
+            self.assertIn("[INFO] [手動執行] 測試手動紀錄", content)
+            self.assertIn("[INFO] [手動補檔] 測試補檔紀錄", content)
+
+            # build_arg_parser 與 build_scheduler_command 測試
+            args_auto = oa.build_arg_parser().parse_args(["--auto"])
+            self.assertTrue(args_auto.auto)
+            self.assertIsNone(args_auto.source)
+            args_sched = oa.build_arg_parser().parse_args(["--source", "schedule"])
+            self.assertEqual(args_sched.source, "schedule")
+
+            _py, py_args, _cwd = oa.build_scheduler_command(
+                base_dir=Path(tmp), is_frozen=False, executable_path=r"C:\Python313\python.exe"
+            )
+            self.assertIn("--source schedule", py_args)
+
 
 if __name__ == "__main__":
     unittest.main()

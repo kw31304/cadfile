@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import html
 import json
@@ -55,7 +55,21 @@ def get_default_output_root(base_dir: Path = BASE_DIR) -> Path:
 
 OUTPUT_ROOT_DIR = get_default_output_root(BASE_DIR)
 STATE_DB_PATH = BASE_DIR / "state.db"
-LOG_FILE_PATH = BASE_DIR / "logs" / "archiver.log"
+LOG_DIR = BASE_DIR / "logs"
+LOG_RETENTION_DAYS = 15
+_DAILY_LOG_NAME_RE = re.compile(r"^archiver_(\d{4}-\d{2}-\d{2})\.log$")
+
+
+def get_daily_log_path(
+    log_dir: Path = LOG_DIR,
+    target_dt: datetime | date | None = None,
+) -> Path:
+    """回傳指定日期的每日日誌路徑（預設為今天）。"""
+    dt = target_dt or datetime.now()
+    return log_dir / f"archiver_{dt.strftime('%Y-%m-%d')}.log"
+
+
+LOG_FILE_PATH = get_daily_log_path(LOG_DIR)
 
 # 目標帳號與資料夾設定：
 # - TARGET_ACCOUNT_EMAIL: 設為 None 代表使用 Outlook 預設帳號；
@@ -143,40 +157,217 @@ _RULE_FIELD_ALIASES = {
 }
 
 
+EXECUTION_SOURCE_LABELS = {
+    "schedule": "排程自動",
+    "manual": "手動執行",
+    "manual_gui": "手動執行",
+    "manual_repair": "手動補檔",
+}
+
+
+def resolve_execution_source_label(source: str | None) -> str:
+    """將執行來源代碼正規化為可讀日誌標籤（排程自動 / 手動執行 / 手動補檔）。"""
+    key = (source or "manual").strip().lower()
+    return EXECUTION_SOURCE_LABELS.get(key, source.strip() if source and source.strip() else "手動執行")
+
+
+class _ExecutionSourceFilter(logging.Filter):
+    """為每筆 LogRecord 注入執行來源標籤 (source_tag)。"""
+
+    def __init__(self, source_tag: str) -> None:
+        super().__init__()
+        self.source_tag = source_tag
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.source_tag = self.source_tag
+        return True
+
+
+def cleanup_old_logs(
+    log_dir: Path = LOG_DIR,
+    retention_days: int = LOG_RETENTION_DAYS,
+    today: date | None = None,
+) -> list[Path]:
+    """清理超過保留天數的每日日誌檔，最多保留 retention_days 天。"""
+    if retention_days <= 0 or not log_dir.exists():
+        return []
+
+    ref_date = today or datetime.now().date()
+    cutoff_date = ref_date - timedelta(days=retention_days - 1)
+    dated_files: list[tuple[date, Path]] = []
+    removed: list[Path] = []
+
+    for candidate in log_dir.iterdir():
+        if not candidate.is_file():
+            continue
+        match = _DAILY_LOG_NAME_RE.match(candidate.name)
+        if match:
+            try:
+                file_date = datetime.strptime(match.group(1), "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if file_date < cutoff_date:
+                try:
+                    candidate.unlink()
+                    removed.append(candidate)
+                except OSError:
+                    pass
+            else:
+                dated_files.append((file_date, candidate))
+        elif candidate.name.startswith("archiver.log."):
+            try:
+                mtime_date = datetime.fromtimestamp(candidate.stat().st_mtime).date()
+                if mtime_date < cutoff_date:
+                    candidate.unlink()
+                    removed.append(candidate)
+            except OSError:
+                pass
+
+    if len(dated_files) > retention_days:
+        dated_files.sort(key=lambda item: item[0], reverse=True)
+        for _d, old_file in dated_files[retention_days:]:
+            try:
+                old_file.unlink()
+                removed.append(old_file)
+            except OSError:
+                pass
+
+    return removed
+
+
+def get_latest_log_path(log_dir: Path = LOG_DIR) -> Path | None:
+    """優先回傳今日日誌路徑；若今日尚未執行則回傳最新一筆歷史日誌。"""
+    today_path = get_daily_log_path(log_dir)
+    if today_path.exists():
+        return today_path
+    if not log_dir.exists():
+        return None
+    dated: list[tuple[str, Path]] = []
+    for candidate in log_dir.iterdir():
+        if candidate.is_file() and _DAILY_LOG_NAME_RE.match(candidate.name):
+            dated.append((candidate.name, candidate))
+    if dated:
+        dated.sort(key=lambda item: item[0], reverse=True)
+        return dated[0][1]
+    legacy = log_dir / "archiver.log"
+    return legacy if legacy.exists() else None
+
+
+class DailyLogFileHandler(logging.Handler):
+    """依當日日期自動寫入 archiver_YYYY-MM-DD.log 並維持最多 N 天保留。"""
+
+    def __init__(
+        self,
+        log_dir: Path = LOG_DIR,
+        retention_days: int = LOG_RETENTION_DAYS,
+        encoding: str = "utf-8",
+    ) -> None:
+        super().__init__()
+        self.log_dir = log_dir
+        self.retention_days = retention_days
+        self.encoding = encoding
+        self._current_date: date | None = None
+        self._inner: logging.FileHandler | None = None
+        self._ensure_handler_for_today()
+
+    def _ensure_handler_for_today(self) -> None:
+        today = datetime.now().date()
+        if self._inner is not None and self._current_date == today:
+            return
+        if self._inner is not None:
+            try:
+                self._inner.close()
+            except Exception:
+                pass
+            self._inner = None
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        target = get_daily_log_path(self.log_dir, today)
+        handler = logging.FileHandler(target, encoding=self.encoding)
+        if self.formatter is not None:
+            handler.setFormatter(self.formatter)
+        handler.setLevel(self.level)
+        self._inner = handler
+        self._current_date = today
+        cleanup_old_logs(self.log_dir, self.retention_days, today=today)
+
+    def setFormatter(self, fmt: logging.Formatter | None) -> None:
+        super().setFormatter(fmt)
+        if self._inner is not None:
+            self._inner.setFormatter(fmt)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._ensure_handler_for_today()
+            if self._inner is not None:
+                self._inner.emit(record)
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        if self._inner is not None:
+            try:
+                self._inner.close()
+            except Exception:
+                pass
+            self._inner = None
+        super().close()
+
+
 def setup_logging(
-    log_path: Path = LOG_FILE_PATH,
+    log_path: Path | None = None,
     verbose: bool = False,
     extra_handlers: Sequence[logging.Handler] = (),
+    source: str = "manual",
+    retention_days: int = LOG_RETENTION_DAYS,
 ) -> logging.Logger:
-    """設定檔案輪替與主控台雙向日誌（UTF-8）。"""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    """設定每日一檔日誌（最多保留 15 天）、執行來源標籤與主控台雙向日誌（UTF-8）。"""
+    source_tag = resolve_execution_source_label(source)
+    source_filter = _ExecutionSourceFilter(source_tag)
+
     logger = logging.getLogger("outlook_archiver")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    for old_handler in list(logger.handlers):
+        try:
+            old_handler.close()
+        except Exception:
+            pass
     logger.handlers.clear()
+    logger.filters.clear()
+    logger.addFilter(source_filter)
 
     formatter = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s",
+        "%(asctime)s [%(levelname)s] [%(source_tag)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    file_handler = RotatingFileHandler(
-        log_path,
-        maxBytes=2 * 1024 * 1024,
-        backupCount=5,
-        encoding="utf-8",
-    )
+    if log_path is None:
+        file_handler: logging.Handler = DailyLogFileHandler(
+            LOG_DIR, retention_days=retention_days, encoding="utf-8"
+        )
+    else:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_path,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
     file_handler.setFormatter(formatter)
     file_handler.setLevel(logging.DEBUG)
+    file_handler.addFilter(source_filter)
     logger.addHandler(file_handler)
 
     if sys.stdout is not None:
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setFormatter(formatter)
         console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+        console_handler.addFilter(source_filter)
         logger.addHandler(console_handler)
 
     for handler in extra_handlers:
         handler.setFormatter(formatter)
+        handler.addFilter(source_filter)
         logger.addHandler(handler)
 
     return logger
@@ -392,7 +583,7 @@ def build_scheduler_command(
         pyw_sibling = exe_p.with_name("pythonw.exe")
         py_exec = str(pyw_sibling if pyw_sibling.exists() else exe_p)
     script_path = base_dir / "outlook_archiver.py"
-    return py_exec, f'-X utf8 "{script_path}"', str(base_dir)
+    return py_exec, f'-X utf8 "{script_path}" --source schedule', str(base_dir)
 
 
 def _run_powershell_no_window(script: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
@@ -2261,6 +2452,17 @@ def build_arg_parser(default_days: int = DAYS_BACK or 7) -> argparse.ArgumentPar
         help="顯示詳細除錯日誌",
     )
     parser.add_argument(
+        "--source",
+        choices=("schedule", "manual"),
+        default=None,
+        help="標記執行來源：schedule（工作排程自動執行）或 manual（手動執行）",
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="排程無人值守模式（未指定 --source 時自動標記為工作排程）",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {APP_VERSION}",
@@ -2271,15 +2473,18 @@ def build_arg_parser(default_days: int = DAYS_BACK or 7) -> argparse.ArgumentPar
 def main(argv: list[str] | None = None) -> int:
     cfg = load_app_config(CONFIG_FILE, BASE_DIR)
     args = build_arg_parser(default_days=cfg.days_back).parse_args(argv)
-    logger = setup_logging(LOG_FILE_PATH, verbose=args.verbose)
+    effective_source = args.source or ("schedule" if args.auto else "manual")
+    source_label = resolve_execution_source_label(effective_source)
+    logger = setup_logging(verbose=args.verbose, source=effective_source)
     days_back = None if args.days == 0 else args.days
     output_root = Path(args.output_dir.strip()) if args.output_dir else Path(cfg.output_root_dir)
     account_email = (args.account.strip() if args.account is not None else cfg.target_account_email) or None
     folder_name = cfg.target_folder_name or None
 
     logger.info(
-        "=== 開始執行 Outlook 附件歸檔工具 %s (dry_run=%s, days_back=%s, output=%s) ===",
+        "=== 開始執行 Outlook 附件歸檔工具 %s (source=%s, dry_run=%s, days_back=%s, output=%s) ===",
         APP_VERSION,
+        source_label,
         args.dry_run,
         days_back,
         output_root,
