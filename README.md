@@ -2,14 +2,14 @@
   <img src="./outlook_archiver/app_icon.png" alt="Outlook Archiver Icon" width="96" />
 </p>
 
-<h1 align="center">Outlook 附件自動分類歸檔工具（V1.3.1）</h1>
+<h1 align="center">Outlook 附件自動分類歸檔工具（V1.4.0）</h1>
 
 <p align="center">
   專為 <strong>Windows 桌面版 Classic Outlook</strong> 設計的 CAD 圖檔與來信附件自動分類歸檔工具
 </p>
 
 <p align="center">
-  <a href="https://github.com/kw31304/cadfile/releases/latest"><strong>👉 前往 GitHub Releases 下載最新執行檔 (OutlookArchiver_V1.3.1.zip)</strong></a>
+  <a href="https://github.com/kw31304/cadfile/releases/latest"><strong>👉 前往 GitHub Releases 下載最新執行檔 (OutlookArchiver_V1.4.0.zip)</strong></a>
 </p>
 
 ---
@@ -46,8 +46,8 @@
 
 ## 同事快速下載與使用
 
-1. 前往 [**Releases 頁面**](https://github.com/kw31304/cadfile/releases/latest) 下載 **`OutlookArchiver_V1.3.1.zip`**。
-2. 解壓縮至本機任意資料夾（例如 `D:\OutlookArchiver\`），雙擊執行 **`OutlookArchiver_V1.3.1.exe`**。
+1. 前往 [**Releases 頁面**](https://github.com/kw31304/cadfile/releases/latest) 下載 **`OutlookArchiver_V1.4.0.zip`**。
+2. 解壓縮至本機任意資料夾（例如 `D:\OutlookArchiver\`），雙擊執行 **`OutlookArchiver_V1.4.0.exe`**。
 3. 確認「輸出根目錄」與「分類規則設定 (`rules.md`)」，建議先執行 **模擬測試 (Dry-Run)** 確認分類結果無誤後，再開始正式歸檔或設定 **⏰ 自動排程**。
 
 詳細操作與常見問題請參閱：[`outlook_archiver/README.md`](./outlook_archiver/README.md)

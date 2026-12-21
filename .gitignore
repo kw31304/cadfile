@@ -19,4 +19,5 @@
 *.log
 state.db
 state.db-*
+.archiver.lock*
 *.py[cod]

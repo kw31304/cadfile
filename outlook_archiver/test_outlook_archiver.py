@@ -661,10 +661,23 @@ class TestOutlookArchiver(unittest.TestCase):
                 days_back=14,
                 target_account_email="colleague@example.com",
                 target_folder_name="",
+                auto_schedule_enabled=True,
+                auto_schedule_interval_minutes=15,
+                auto_schedule_run_on_startup=False,
             )
             oa.save_app_config(custom_cfg, cfg_path)
             reloaded = oa.load_app_config(cfg_path, base_dir=app_dir)
             self.assertEqual(reloaded, custom_cfg)
+
+            # 舊版 config.json（不含 auto_schedule_* 欄位）應自動補齊預設值
+            cfg_path.write_text(
+                '{"output_root_dir": "D:\\\\CAD", "days_back": 7, "target_account_email": ""}',
+                encoding="utf-8",
+            )
+            legacy_loaded = oa.load_app_config(cfg_path, base_dir=app_dir)
+            self.assertTrue(legacy_loaded.auto_schedule_enabled)
+            self.assertEqual(legacy_loaded.auto_schedule_interval_minutes, 30)
+            self.assertTrue(legacy_loaded.auto_schedule_run_on_startup)
 
             cfg_path.write_text("{broken json", encoding="utf-8")
             fallback = oa.load_app_config(cfg_path, base_dir=app_dir)
@@ -682,21 +695,27 @@ class TestOutlookArchiver(unittest.TestCase):
             self.assertFalse(oa.ensure_rules_file(rules_path))
             self.assertEqual(rules_path.read_text(encoding="utf-8"), "# 自訂規則\n")
 
-            # build_scheduler_command：EXE 與直譯模式
-            fake_exe = str(app_dir / "OutlookArchiver_V1.2.exe")
+            # build_scheduler_command：EXE 與直譯模式（預設為開機登入啟動 --minimized，保留 --auto 相容）
+            fake_exe = str(app_dir / "OutlookArchiver_V1.4.0.exe")
             exe_cmd, exe_args, exe_cwd = oa.build_scheduler_command(
                 base_dir=app_dir, is_frozen=True, executable_path=fake_exe
             )
             self.assertEqual(Path(exe_cmd), Path(fake_exe).resolve())
-            self.assertEqual(exe_args, "--auto")
+            self.assertEqual(exe_args, "--minimized")
             self.assertEqual(Path(exe_cwd), Path(fake_exe).resolve().parent)
+
+            _exe2, exe_auto_args, _cwd2 = oa.build_scheduler_command(
+                base_dir=app_dir, is_frozen=True, executable_path=fake_exe, mode="auto"
+            )
+            self.assertEqual(exe_auto_args, "--auto")
 
             py_cmd, py_args, py_cwd = oa.build_scheduler_command(
                 base_dir=app_dir, is_frozen=False, executable_path=r"C:\Python313\python.exe"
             )
             self.assertTrue(py_cmd.endswith("python.exe") or py_cmd.endswith("pythonw.exe"))
             self.assertIn("-X utf8", py_args)
-            self.assertIn("outlook_archiver.py", py_args)
+            self.assertIn("outlook_archiver_gui.py", py_args)
+            self.assertIn("--minimized", py_args)
             self.assertEqual(Path(py_cwd), app_dir)
 
     def test_integrity_audit_repair_missing_and_modified_original_backup(self) -> None:
@@ -910,10 +929,156 @@ class TestOutlookArchiver(unittest.TestCase):
             args_sched = oa.build_arg_parser().parse_args(["--source", "schedule"])
             self.assertEqual(args_sched.source, "schedule")
 
-            _py, py_args, _cwd = oa.build_scheduler_command(
+            _py, py_args_startup, _cwd = oa.build_scheduler_command(
                 base_dir=Path(tmp), is_frozen=False, executable_path=r"C:\Python313\python.exe"
             )
-            self.assertIn("--source schedule", py_args)
+            self.assertIn("--minimized", py_args_startup)
+            _py2, py_args_auto, _cwd2 = oa.build_scheduler_command(
+                base_dir=Path(tmp),
+                is_frozen=False,
+                executable_path=r"C:\Python313\python.exe",
+                mode="auto",
+            )
+            self.assertIn("--source schedule", py_args_auto)
+
+    def test_list_downloaded_attachments_returns_all_without_truncation_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = oa.StateStore(root / "state.db")
+            try:
+                total = 5055
+                with store._conn:
+                    store._conn.executemany(
+                        """
+                        INSERT INTO processed_attachments
+                            (message_key, attachment_key, saved_path, target_folder, processed_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                f"m{i}",
+                                f"1:file_{i}.dwg:100",
+                                str(root / "合宏展" / "2026-11-26_AM0938" / f"file_{i}.dwg"),
+                                "合宏展",
+                                f"2026-11-27T10:{i // 60:02d}:{i % 60:02d}",
+                            )
+                            for i in range(total)
+                        ],
+                    )
+                all_rows = store.list_downloaded_attachments()
+                self.assertEqual(len(all_rows), total)
+                limited_rows = store.list_downloaded_attachments(limit=500)
+                self.assertEqual(len(limited_rows), 500)
+            finally:
+                store.close()
+
+    def test_execution_lock_prevents_concurrent_runs_and_skips_auto_schedule(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+            lock_path = oa.get_execution_lock_path(db_path)
+
+            first_lock = oa.ExecutionLock(lock_path=lock_path, owner_label="手動執行")
+            second_lock = oa.ExecutionLock(lock_path=lock_path, owner_label="排程自動")
+
+            first_lock.acquire()
+            try:
+                busy, holder = oa.ExecutionLock.is_busy(lock_path)
+                self.assertTrue(busy)
+                self.assertIn("手動執行", holder)
+
+                with self.assertRaises(oa.ExecutionLockBusyError) as ctx:
+                    second_lock.acquire()
+                self.assertIn("手動執行", ctx.exception.holder_desc)
+
+                # 跨行程測試：子行程嘗試取得鎖應被阻擋
+                probe_code = (
+                    "import sys; sys.path.insert(0, r'"
+                    + str(Path(__file__).resolve().parent)
+                    + "'); import outlook_archiver as oa; from pathlib import Path; "
+                    + f"lk = oa.ExecutionLock(Path(r'{lock_path}'), owner_label='子行程'); "
+                    + "print('BUSY' if not lk.try_acquire() else 'ACQUIRED')"
+                )
+                sub_res = subprocess.run(
+                    [sys.executable, "-c", probe_code],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(sub_res.stdout.strip(), "BUSY")
+
+                # main(--auto) 遇到執行鎖被佔用時應安全略過並回傳 0
+                orig_state_db = oa.STATE_DB_PATH
+                orig_log_dir = oa.LOG_DIR
+                oa.STATE_DB_PATH = db_path
+                oa.LOG_DIR = root / "logs"
+                try:
+                    rc_auto = oa.main(["--auto"])
+                    self.assertEqual(rc_auto, 0)
+                    rc_manual = oa.main([])
+                    self.assertEqual(rc_manual, 1)
+                finally:
+                    oa.STATE_DB_PATH = orig_state_db
+                    oa.LOG_DIR = orig_log_dir
+                    logger = oa.logging.getLogger("outlook_archiver")
+                    for h in list(logger.handlers):
+                        h.close()
+                    logger.handlers.clear()
+                    logger.filters.clear()
+            finally:
+                first_lock.release()
+
+            self.assertFalse(first_lock.meta_path.exists())
+            busy_after, _ = oa.ExecutionLock.is_busy(lock_path)
+            self.assertFalse(busy_after)
+
+    def test_inspect_archived_files_filters_by_target_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = oa.StateStore(root / "state.db")
+            try:
+                p_hhj = root / "合宏展" / "2026-12-01_AM0900" / "A.dwg"
+                p_sw = root / "單井" / "2026-12-01_AM0900" / "B.dwg"
+                p_hhj.parent.mkdir(parents=True, exist_ok=True)
+                p_hhj.write_bytes(b"hhj-ok")
+                # 故意讓單井 B.dwg 缺檔，另外再加一筆合宏展缺檔
+                p_hhj_missing = root / "合宏展" / "2026-12-01_AM0901" / "A_miss.dwg"
+
+                store.mark_attachment_downloaded(
+                    "m1", "1:A.dwg:6", p_hhj, "合宏展",
+                    file_size=6, sha256=oa.compute_file_sha256(p_hhj),
+                )
+                store.mark_attachment_downloaded(
+                    "m2", "1:A_miss.dwg:10", p_hhj_missing, "合宏展",
+                    file_size=10, sha256="deadbeef",
+                )
+                store.mark_attachment_downloaded(
+                    "m3", "1:B.dwg:12", p_sw, "單井",
+                    file_size=12, sha256="cafebabe",
+                )
+
+                self.assertEqual(set(store.list_tracked_folders()), {"合宏展", "單井"})
+
+                # 僅掃描「單井」：總筆數應為 1 且僅回報 B.dwg 缺檔
+                res_sw = oa.inspect_archived_files(store, target_folders=["單井"])
+                self.assertEqual(res_sw.total_records, 1)
+                self.assertEqual(res_sw.missing_count, 1)
+                self.assertEqual([i.target_folder for i in res_sw.issues], ["單井"])
+
+                # 傳入空清單：回傳 0 筆
+                res_empty = oa.inspect_archived_files(store, target_folders=[])
+                self.assertEqual(res_empty.total_records, 0)
+                self.assertEqual(res_empty.issues, ())
+
+                # target_folders=None：掃描全部 3 筆，2 筆缺檔
+                res_all = oa.inspect_archived_files(store, target_folders=None)
+                self.assertEqual(res_all.total_records, 3)
+                self.assertEqual(res_all.missing_count, 2)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

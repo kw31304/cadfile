@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import csv
 import ctypes
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
 import importlib.util
 import logging
 from pathlib import Path
 import re
 import sys
 
-from PySide6.QtCore import QByteArray, QRect, QSettings, QSize, Qt, QThread, QTime, QUrl, Signal
+from PySide6.QtCore import QByteArray, QRect, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -28,9 +29,11 @@ from PySide6.QtGui import (
     QTextCharFormat,
     QTextCursor,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -49,6 +52,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -57,7 +61,6 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
     QSystemTrayIcon,
     QTabWidget,
-    QTimeEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -117,6 +120,7 @@ class ArchiveWorker(QThread):
         ignore_inline: bool,
         use_datetime_subfolder: bool,
         save_email_html: bool,
+        source: str = "manual_gui",
     ) -> None:
         super().__init__()
         self.dry_run = dry_run
@@ -126,6 +130,7 @@ class ArchiveWorker(QThread):
         self.ignore_inline = ignore_inline
         self.use_datetime_subfolder = use_datetime_subfolder
         self.save_email_html = save_email_html
+        self.source = source
         self._cancel_flag = False
 
     def request_cancel(self) -> None:
@@ -136,7 +141,7 @@ class ArchiveWorker(QThread):
 
         pythoncom.CoInitialize()
         qt_handler = QtLogHandler(lambda lvl, msg: self.log_received.emit(lvl, msg))
-        logger = oa.setup_logging(verbose=False, extra_handlers=[qt_handler], source="manual_gui")
+        logger = oa.setup_logging(verbose=False, extra_handlers=[qt_handler], source=self.source)
 
         stats = {
             "scanned_mails": 0,
@@ -148,7 +153,32 @@ class ArchiveWorker(QThread):
         error_msg = ""
 
         mode_text = "模擬測試 (Dry-Run)" if self.dry_run else "正式歸檔"
+        owner_label = (
+            "排程自動"
+            if self.source == "schedule"
+            else ("模擬測試" if self.dry_run else "手動執行")
+        )
         logger.info("=== [%s] 開始執行 (days_back=%s) ===", mode_text, self.days_back)
+
+        lock = oa.ExecutionLock(
+            oa.get_execution_lock_path(oa.STATE_DB_PATH),
+            owner_label=owner_label,
+        )
+        try:
+            lock.acquire()
+        except oa.ExecutionLockBusyError as exc:
+            logger.warning(
+                "偵測到%s正在執行中，本次 [%s] 已取消，以避免檔案衝突。",
+                exc.holder_desc,
+                mode_text,
+            )
+            error_msg = (
+                f"目前有其他作業正在執行中（{exc.holder_desc}），"
+                "為避免與排程衝突導致檔案存取錯誤，請待其完成後再試。"
+            )
+            pythoncom.CoUninitialize()
+            self.finished_run.emit(stats, error_msg)
+            return
 
         state_store = oa.StateStore(oa.STATE_DB_PATH)
         try:
@@ -186,6 +216,7 @@ class ArchiveWorker(QThread):
             logger.exception("執行過程發生錯誤：%s", exc)
         finally:
             state_store.close()
+            lock.release()
             pythoncom.CoUninitialize()
 
         self.finished_run.emit(stats, error_msg)
@@ -197,8 +228,9 @@ class AuditWorker(QThread):
     progress_updated = Signal(int, int, str)
     finished_audit = Signal(object, str)
 
-    def __init__(self) -> None:
+    def __init__(self, *, target_folders: Sequence[str] | None = None) -> None:
         super().__init__()
+        self.target_folders = list(target_folders) if target_folders is not None else None
         self._cancel_flag = False
 
     def request_cancel(self) -> None:
@@ -211,11 +243,23 @@ class AuditWorker(QThread):
             self.finished_audit.emit(result, error_msg)
             return
 
+        lock = oa.ExecutionLock(
+            oa.get_execution_lock_path(oa.STATE_DB_PATH),
+            owner_label="缺檔與變更檢查",
+        )
+        try:
+            lock.acquire()
+        except oa.ExecutionLockBusyError as exc:
+            error_msg = f"目前有其他作業正在執行中（{exc.holder_desc}），請待其完成後再執行檢查。"
+            self.finished_audit.emit(result, error_msg)
+            return
+
         state_store = oa.StateStore(oa.STATE_DB_PATH)
         try:
             result = oa.inspect_archived_files(
                 state_store,
                 backfill_legacy=True,
+                target_folders=self.target_folders,
                 cancel_requested=lambda: self._cancel_flag,
                 progress_callback=lambda idx, total, name: self.progress_updated.emit(
                     idx, total, name
@@ -225,6 +269,7 @@ class AuditWorker(QThread):
             error_msg = str(exc)
         finally:
             state_store.close()
+            lock.release()
 
         self.finished_audit.emit(result, error_msg)
 
@@ -263,6 +308,19 @@ class RepairWorker(QThread):
             "errors": 0,
         }
         error_msg = ""
+        lock = oa.ExecutionLock(
+            oa.get_execution_lock_path(oa.STATE_DB_PATH),
+            owner_label="手動補檔",
+        )
+        try:
+            lock.acquire()
+        except oa.ExecutionLockBusyError as exc:
+            logger.warning("偵測到%s正在執行中，本次 [手動補檔] 已取消。", exc.holder_desc)
+            error_msg = f"目前有其他作業正在執行中（{exc.holder_desc}），請待其完成後再執行補檔。"
+            pythoncom.CoUninitialize()
+            self.finished_repair.emit(stats, error_msg)
+            return
+
         state_store = oa.StateStore(oa.STATE_DB_PATH)
         try:
             logger.info("=== [缺檔與變更比對補齊] 開始處理 %d 個項目 ===", len(self.issues))
@@ -289,6 +347,7 @@ class RepairWorker(QThread):
             logger.exception("補齊作業發生錯誤：%s", exc)
         finally:
             state_store.close()
+            lock.release()
             pythoncom.CoUninitialize()
 
         self.finished_repair.emit(stats, error_msg)
@@ -619,6 +678,24 @@ def _build_stylesheet(t: dict[str, str]) -> str:
             selection-background-color: #334155;
             selection-color: #F8FAFC;
         }}
+        QLabel#StatusRowLabel {{
+            font-size: 13px;
+            font-weight: 600;
+            color: {t["muted_text"]};
+            background: transparent;
+        }}
+        QLabel#StatusValueLabel {{
+            font-size: 14px;
+            font-weight: 600;
+            color: {t["text"]};
+            background: transparent;
+        }}
+        QLabel#StatusTimeLabel {{
+            font-size: 14px;
+            font-weight: 600;
+            color: {t["text"]};
+            background: transparent;
+        }}
         QComboBox QAbstractItemView {{
             background-color: {t["surface_bg"]};
             color: {t["text"]};
@@ -868,15 +945,23 @@ class StatCard(QFrame):
         super().__init__()
         self._accent_color = accent_color
         self.setObjectName("StatCard")
+        self.setMinimumHeight(140)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(4)
+        layout.setContentsMargins(20, 22, 20, 22)
+        layout.setSpacing(10)
 
         self.title_label = QLabel(title)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_label.setWordWrap(True)
         self.value_label = QLabel("0")
-        self.value_label.setFont(_create_mono_font(18))
+        self.value_label.setFont(_create_mono_font(34))
+        self.value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout.addStretch(1)
         layout.addWidget(self.title_label)
         layout.addWidget(self.value_label)
+        layout.addStretch(1)
         self.apply_theme(_THEMES["light"])
 
     def apply_theme(self, theme: dict[str, str]) -> None:
@@ -885,16 +970,16 @@ class StatCard(QFrame):
             QFrame#StatCard {{
                 background-color: {theme["surface_bg"]};
                 border: 1px solid {theme["border"]};
-                border-left: 4px solid {self._accent_color};
-                border-radius: 8px;
+                border-left: 5px solid {self._accent_color};
+                border-radius: 10px;
             }}
             """
         )
         self.title_label.setStyleSheet(
-            f"color: {theme['muted_text']}; font-size: 12px; font-weight: 500; background: transparent;"
+            f"color: {theme['muted_text']}; font-size: 14px; font-weight: 600; background: transparent;"
         )
         self.value_label.setStyleSheet(
-            f"color: {theme['title_text']}; font-size: 24px; font-weight: bold; background: transparent;"
+            f"color: {theme['title_text']}; font-size: 48px; font-weight: bold; background: transparent;"
         )
 
     def set_value(self, value: int) -> None:
@@ -1072,90 +1157,112 @@ def _resolve_app_icon() -> QIcon:
 
 
 class ScheduleDialog(QDialog):
-    """Windows 工作排程器一鍵設定對話框。"""
+    """程式內建自動排程與 Windows 開機自動啟動設定對話框。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = getattr(parent, "_active_theme", _THEMES["light"])
-        self.setWindowTitle("Windows 自動排程設定")
-        self.setMinimumWidth(520)
+        self._main_win = parent
+        self.setWindowTitle("自動排程與開機啟動設定")
+        self.setMinimumWidth(560)
         self._build_ui()
+        self._load_builtin_settings()
         self._refresh_status()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
 
         desc = QLabel(
-            "建立後將以目前設定檔（config.json）與分類規則（rules.md）於背景自動執行歸檔。\n"
-            "注意：需保持「僅在使用者登入時執行」，以正確連線桌面版 Classic Outlook。"
+            "定時掃描已全權交由本工具內建排程執行，不會重複啟動多個背景程式；\n"
+            "Windows 工作排程器僅負責在開機登入後自動開啟本工具並縮至系統列常駐。"
         )
         desc.setObjectName("HelperText")
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        status_card = CardFrame("目前排程狀態")
-        self.status_label = QLabel("讀取中...")
-        self.status_label.setWordWrap(True)
-        status_card.body_layout.addWidget(self.status_label)
-        layout.addWidget(status_card)
+        # 卡片 1：程式內建自動排程
+        builtin_card = CardFrame("程式內建自動排程（由本工具定時執行）")
+        builtin_form = QGridLayout()
+        builtin_form.setHorizontalSpacing(14)
+        builtin_form.setVerticalSpacing(10)
 
-        form_card = CardFrame("排程週期設定")
-        form = QGridLayout()
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(10)
-
-        lbl_time = QLabel("每日開始時間")
-        lbl_time.setObjectName("FormLabel")
-        self.start_time_edit = QTimeEdit(QTime(8, 30))
-        self.start_time_edit.setDisplayFormat("HH:mm")
-        self.start_time_edit.setFixedWidth(120)
-        form.addWidget(lbl_time, 0, 0)
-        form.addWidget(self.start_time_edit, 0, 1, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.enable_auto_cb = QCheckBox("啟用內建自動排程（工具開啟或常駐系統列時自動定時歸檔）")
+        self.enable_auto_cb.toggled.connect(self._on_builtin_controls_changed)
+        builtin_form.addWidget(self.enable_auto_cb, 0, 0, 1, 2)
 
         lbl_interval = QLabel("重複執行間隔")
         lbl_interval.setObjectName("FormLabel")
         self.interval_combo = QComboBox()
-        for minutes in (15, 30, 60, 120):
+        for minutes in (5, 10, 15, 30, 60, 120):
             self.interval_combo.addItem(f"每 {minutes} 分鐘", minutes)
-        self.interval_combo.setCurrentIndex(1)  # 預設 30 分鐘
         self.interval_combo.setFixedWidth(160)
-        form.addWidget(lbl_interval, 1, 0)
-        form.addWidget(self.interval_combo, 1, 1, alignment=Qt.AlignmentFlag.AlignLeft)
+        builtin_form.addWidget(lbl_interval, 1, 0)
+        builtin_form.addWidget(self.interval_combo, 1, 1, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        exe_path, arguments, work_dir = oa.build_scheduler_command()
+        self.run_startup_cb = QCheckBox("啟動本工具時先自動執行一次")
+        builtin_form.addWidget(self.run_startup_cb, 2, 0, 1, 2)
+
+        self.builtin_status_label = QLabel("")
+        self.builtin_status_label.setObjectName("HelperText")
+        self.builtin_status_label.setWordWrap(True)
+        builtin_form.addWidget(self.builtin_status_label, 3, 0, 1, 2)
+        builtin_form.setColumnStretch(1, 1)
+
+        builtin_card.body_layout.addLayout(builtin_form)
+        layout.addWidget(builtin_card)
+
+        # 卡片 2：Windows 開機自動執行（工作排程器）
+        win_card = CardFrame("Windows 開機自動啟動設定（工作排程器）")
+        win_layout = QVBoxLayout()
+        win_layout.setContentsMargins(0, 0, 0, 0)
+        win_layout.setSpacing(10)
+
+        self.status_label = QLabel("讀取中...")
+        self.status_label.setWordWrap(True)
+        win_layout.addWidget(self.status_label)
+
+        cmd_form = QGridLayout()
+        cmd_form.setHorizontalSpacing(14)
+        cmd_form.setVerticalSpacing(6)
+        exe_path, arguments, work_dir = oa.build_scheduler_command(mode="startup")
         cmd_preview = f'"{exe_path}" {arguments}'.strip()
-        lbl_cmd = QLabel("排程執行指令")
+        lbl_cmd = QLabel("開機啟動指令")
         lbl_cmd.setObjectName("FormLabel")
         cmd_label = QLabel(cmd_preview)
         cmd_label.setFont(_create_mono_font(9))
         cmd_label.setWordWrap(True)
         cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addWidget(lbl_cmd, 2, 0, alignment=Qt.AlignmentFlag.AlignTop)
-        form.addWidget(cmd_label, 2, 1)
+        cmd_form.addWidget(lbl_cmd, 0, 0, alignment=Qt.AlignmentFlag.AlignTop)
+        cmd_form.addWidget(cmd_label, 0, 1)
 
         lbl_dir = QLabel("工作目錄")
         lbl_dir.setObjectName("FormLabel")
         dir_label = QLabel(work_dir)
         dir_label.setFont(_create_mono_font(9))
         dir_label.setWordWrap(True)
-        form.addWidget(lbl_dir, 3, 0, alignment=Qt.AlignmentFlag.AlignTop)
-        form.addWidget(dir_label, 3, 1)
-        form.setColumnStretch(1, 1)
+        cmd_form.addWidget(lbl_dir, 1, 0, alignment=Qt.AlignmentFlag.AlignTop)
+        cmd_form.addWidget(dir_label, 1, 1)
+        cmd_form.setColumnStretch(1, 1)
+        win_layout.addLayout(cmd_form)
 
-        form_card.body_layout.addLayout(form)
-        layout.addWidget(form_card)
+        win_card.body_layout.addLayout(win_layout)
+        layout.addWidget(win_card)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.apply_btn = QPushButton("建立 / 更新排程")
+        self.apply_btn = QPushButton("儲存並建立開機啟動")
         self.apply_btn.setObjectName("PrimaryBtn")
         self.apply_btn.setIcon(_render_svg_icon("clock", "#FFFFFF", self._theme["btn_disabled_text"]))
         self.apply_btn.setIconSize(QSize(16, 16))
-        self.apply_btn.clicked.connect(self._on_apply)
+        self.apply_btn.clicked.connect(self._on_apply_with_startup)
 
-        self.remove_btn = QPushButton("移除排程")
+        self.save_builtin_btn = QPushButton("僅套用內建排程")
+        self.save_builtin_btn.setObjectName("SecondaryAccentBtn")
+        self.save_builtin_btn.clicked.connect(self._on_save_builtin_only)
+
+        self.remove_btn = QPushButton("移除開機排程")
         self.remove_btn.setObjectName("DangerBtn")
         self.remove_btn.setIcon(_render_svg_icon("trash", "#FFFFFF", self._theme["btn_disabled_text"]))
         self.remove_btn.setIconSize(QSize(16, 16))
@@ -1166,56 +1273,121 @@ class ScheduleDialog(QDialog):
         button_box.rejected.connect(self.reject)
 
         btn_row.addWidget(self.apply_btn)
+        btn_row.addWidget(self.save_builtin_btn)
         btn_row.addWidget(self.remove_btn)
         btn_row.addStretch()
         btn_row.addWidget(button_box)
         layout.addLayout(btn_row)
 
+    def _load_builtin_settings(self) -> None:
+        cfg = getattr(self._main_win, "app_config", None) or oa.load_app_config(oa.CONFIG_FILE)
+        self.enable_auto_cb.setChecked(bool(cfg.auto_schedule_enabled))
+        self.run_startup_cb.setChecked(bool(cfg.auto_schedule_run_on_startup))
+
+        interval = int(cfg.auto_schedule_interval_minutes or 30)
+        idx = self.interval_combo.findData(interval)
+        if idx < 0:
+            self.interval_combo.addItem(f"每 {interval} 分鐘", interval)
+            idx = self.interval_combo.findData(interval)
+        self.interval_combo.setCurrentIndex(max(0, idx))
+        self._on_builtin_controls_changed(self.enable_auto_cb.isChecked())
+
+    def _on_builtin_controls_changed(self, enabled: bool) -> None:
+        self.interval_combo.setEnabled(enabled)
+        self.run_startup_cb.setEnabled(enabled)
+        next_dt = getattr(self._main_win, "_next_auto_run_at", None)
+        if enabled and next_dt is not None:
+            self.builtin_status_label.setText(
+                f"目前狀態：已啟用 ｜ 下次自動執行：{next_dt.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+        elif enabled:
+            self.builtin_status_label.setText("目前狀態：已啟用（套用後立即開始計時）")
+        else:
+            self.builtin_status_label.setText("目前狀態：已停用（僅保留手動執行）")
+
+    def _persist_builtin_settings(self) -> oa.AppConfig:
+        base_cfg = getattr(self._main_win, "app_config", None) or oa.load_app_config(oa.CONFIG_FILE)
+        updated = oa.AppConfig(
+            output_root_dir=base_cfg.output_root_dir,
+            days_back=base_cfg.days_back,
+            target_account_email=base_cfg.target_account_email,
+            target_folder_name=base_cfg.target_folder_name,
+            auto_schedule_enabled=self.enable_auto_cb.isChecked(),
+            auto_schedule_interval_minutes=int(self.interval_combo.currentData() or 30),
+            auto_schedule_run_on_startup=self.run_startup_cb.isChecked(),
+        )
+        oa.save_app_config(updated, oa.CONFIG_FILE)
+        if hasattr(self._main_win, "reload_auto_schedule"):
+            self._main_win.reload_auto_schedule(updated)
+        self._on_builtin_controls_changed(updated.auto_schedule_enabled)
+        return updated
+
     def _refresh_status(self) -> None:
         info = oa.query_windows_scheduled_task(oa.DEFAULT_TASK_NAME)
         if info is None:
-            self.status_label.setText(f"尚未建立工作排程（名稱：{oa.DEFAULT_TASK_NAME}）。")
+            self.status_label.setText(f"尚未建立開機啟動排程（名稱：{oa.DEFAULT_TASK_NAME}）。")
             self.remove_btn.setEnabled(False)
             return
 
         state = info.get("State", "未知")
-        next_run = info.get("NextRunTime", "") or "未排定"
-        interval = info.get("Interval", "") or ""
+        trig_type = info.get("TriggerType", "")
         execute = info.get("Execute", "")
         args = info.get("Arguments", "")
-        interval_text = f" ｜ 間隔：{interval}" if interval else ""
+        if trig_type == "AtLogOn":
+            mode_desc = "登入時啟動（縮至系統列）"
+        elif trig_type == "Interval":
+            mode_desc = "舊版定時重複模式（建議點擊「儲存並建立開機啟動」更新為僅開機啟動）"
+        else:
+            mode_desc = trig_type or "已設定"
         self.status_label.setText(
-            f"已啟用排程：{oa.DEFAULT_TASK_NAME}（狀態：{state}）\n"
-            f"下次執行：{next_run}{interval_text}\n"
+            f"已啟用開機排程：{oa.DEFAULT_TASK_NAME}（狀態：{state} ｜ 模式：{mode_desc}）\n"
             f"執行命令：{execute} {args}".strip()
         )
         self.remove_btn.setEnabled(True)
 
-    def _on_apply(self) -> None:
-        start_time = self.start_time_edit.time().toString("HH:mm")
-        interval = int(self.interval_combo.currentData() or 30)
+    def _on_save_builtin_only(self) -> None:
         try:
+            updated = self._persist_builtin_settings()
+        except Exception as exc:
+            QMessageBox.critical(self, "儲存失敗", f"無法儲存內建排程設定：\n{exc}")
+            return
+
+        if updated.auto_schedule_enabled:
+            msg = f"已啟用程式內建自動排程：每 {updated.auto_schedule_interval_minutes} 分鐘執行一次。"
+        else:
+            msg = "已停用程式內建自動排程。"
+        QMessageBox.information(self, "已套用", msg)
+
+    def _on_apply_with_startup(self) -> None:
+        try:
+            updated = self._persist_builtin_settings()
             oa.register_windows_scheduled_task(
                 task_name=oa.DEFAULT_TASK_NAME,
-                start_time=start_time,
-                interval_minutes=interval,
+                mode="startup",
             )
         except Exception as exc:
-            QMessageBox.critical(self, "排程設定失敗", f"無法建立或更新 Windows 排程：\n{exc}")
+            QMessageBox.critical(self, "排程設定失敗", f"無法建立或更新 Windows 開機啟動排程：\n{exc}")
             return
 
         self._refresh_status()
+        sched_msg = (
+            f"程式內建排程：每 {updated.auto_schedule_interval_minutes} 分鐘自動執行一次"
+            if updated.auto_schedule_enabled
+            else "程式內建排程：目前為停用狀態"
+        )
         QMessageBox.information(
             self,
-            "排程已更新",
-            f"已建立背景排程「{oa.DEFAULT_TASK_NAME}」\n每日 {start_time} 起，每 {interval} 分鐘自動執行一次。",
+            "設定完成",
+            f"已建立 Windows 開機（登入）自動啟動「{oa.DEFAULT_TASK_NAME}」！\n"
+            f"{sched_msg}。",
         )
 
     def _on_remove(self) -> None:
         reply = QMessageBox.question(
             self,
-            "確認移除排程",
-            f"確定要移除 Windows 自動排程「{oa.DEFAULT_TASK_NAME}」嗎？",
+            "確認移除開機排程",
+            f"確定要移除 Windows 開機啟動排程「{oa.DEFAULT_TASK_NAME}」嗎？\n"
+            "（工具開啟期間的內建自動排程不會受影響）",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1227,7 +1399,7 @@ class ScheduleDialog(QDialog):
             QMessageBox.critical(self, "移除排程失敗", f"無法移除 Windows 排程：\n{exc}")
             return
         self._refresh_status()
-        QMessageBox.information(self, "已完成", f"已移除 Windows 自動排程「{oa.DEFAULT_TASK_NAME}」。")
+        QMessageBox.information(self, "已完成", f"已移除 Windows 開機啟動排程「{oa.DEFAULT_TASK_NAME}」。")
 
 
 class IntegrityCheckDialog(QDialog):
@@ -1247,15 +1419,17 @@ class IntegrityCheckDialog(QDialog):
         self.worker: RepairWorker | None = None
         self.audit_worker: AuditWorker | None = None
         self.audit_result: oa.IntegrityAuditResult | None = None
+        self._vendor_checkboxes: list[QCheckBox] = []
+        self._last_target_folders: list[str] | None = None
         self.setWindowTitle("檔案完整性檢查（缺檔補齊與指紋比對）")
-        self.resize(940, 560)
+        self.resize(960, 620)
         self._build_ui()
         self.run_audit()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
         desc_card = CardFrame(margins=(14, 12, 14, 12), spacing=6)
         desc = QLabel(
@@ -1271,6 +1445,54 @@ class IntegrityCheckDialog(QDialog):
         self.summary_label.setStyleSheet("font-weight: 600; background: transparent;")
         desc_card.body_layout.addWidget(self.summary_label)
         layout.addWidget(desc_card)
+
+        # 分類規則廠商（資料夾）指定掃描開關卡片
+        filter_card = CardFrame(margins=(14, 10, 14, 10), spacing=8)
+        filter_top = QHBoxLayout()
+        filter_top.setContentsMargins(0, 0, 0, 0)
+        filter_top.setSpacing(8)
+
+        self.filter_vendor_cb = QCheckBox("僅掃描指定分類廠商（資料夾）")
+        self.filter_vendor_cb.setToolTip(
+            "關閉時掃描全部資料庫紀錄；開啟後僅比對下方勾選的分類廠商資料夾。"
+        )
+        self.filter_vendor_cb.toggled.connect(self._on_vendor_filter_toggled)
+
+        self.vendor_select_all_btn = QPushButton("全選廠商")
+        self.vendor_select_all_btn.clicked.connect(lambda: self._set_all_vendors(True))
+        self.vendor_clear_all_btn = QPushButton("全不選")
+        self.vendor_clear_all_btn.clicked.connect(lambda: self._set_all_vendors(False))
+        self.apply_filter_btn = QPushButton("依範圍掃描")
+        self.apply_filter_btn.setObjectName("SecondaryAccentBtn")
+        self.apply_filter_btn.setIcon(
+            _render_svg_icon("search", self._theme["secondary_accent_text"], self._theme["btn_disabled_text"])
+        )
+        self.apply_filter_btn.setIconSize(QSize(15, 15))
+        self.apply_filter_btn.clicked.connect(self.run_audit)
+
+        filter_top.addWidget(self.filter_vendor_cb)
+        filter_top.addStretch()
+        filter_top.addWidget(self.vendor_select_all_btn)
+        filter_top.addWidget(self.vendor_clear_all_btn)
+        filter_top.addWidget(self.apply_filter_btn)
+        filter_card.body_layout.addLayout(filter_top)
+
+        self._vendor_container = QWidget()
+        self._vendor_grid = QGridLayout(self._vendor_container)
+        self._vendor_grid.setContentsMargins(2, 2, 2, 2)
+        self._vendor_grid.setHorizontalSpacing(14)
+        self._vendor_grid.setVerticalSpacing(4)
+
+        self._vendor_scroll = QScrollArea()
+        self._vendor_scroll.setWidgetResizable(True)
+        self._vendor_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._vendor_scroll.setMaximumHeight(96)
+        self._vendor_scroll.setWidget(self._vendor_container)
+        filter_card.body_layout.addWidget(self._vendor_scroll)
+        layout.addWidget(filter_card)
+
+        self._populate_vendor_checkboxes()
+        self._on_vendor_filter_toggled(False)
 
         self.issue_tree = QTreeWidget()
         self.issue_tree.setColumnCount(5)
@@ -1335,6 +1557,84 @@ class IntegrityCheckDialog(QDialog):
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
 
+    def _populate_vendor_checkboxes(self) -> None:
+        while self._vendor_grid.count():
+            child = self._vendor_grid.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        self._vendor_checkboxes.clear()
+
+        rule_folders: list[str] = []
+        try:
+            if oa.RULES_FILE.exists():
+                rule_folders = [r.folder_name for r in oa.parse_rules_markdown(oa.RULES_FILE)]
+        except Exception:
+            rule_folders = []
+
+        db_folders: list[str] = []
+        if oa.STATE_DB_PATH.exists():
+            store = oa.StateStore(oa.STATE_DB_PATH)
+            try:
+                db_folders = store.list_tracked_folders()
+            except Exception:
+                db_folders = []
+            finally:
+                store.close()
+
+        options: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for name in rule_folders:
+            if name and name not in seen:
+                seen.add(name)
+                options.append((name, name))
+
+        if oa.DEFAULT_FOLDER not in seen:
+            seen.add(oa.DEFAULT_FOLDER)
+            options.append((oa.DEFAULT_FOLDER, oa.DEFAULT_FOLDER))
+
+        for name in db_folders:
+            if name and name not in seen:
+                seen.add(name)
+                options.append((name, f"{name} (歷史紀錄)"))
+
+        cols = 5
+        for idx, (folder_name, label) in enumerate(options):
+            cb = QCheckBox(label)
+            cb.setProperty("folder_name", folder_name)
+            cb.setChecked(False)
+            self._vendor_grid.addWidget(cb, idx // cols, idx % cols)
+            self._vendor_checkboxes.append(cb)
+
+    def _on_vendor_filter_toggled(self, enabled: bool) -> None:
+        self._vendor_scroll.setVisible(enabled)
+        self.vendor_select_all_btn.setVisible(enabled)
+        self.vendor_clear_all_btn.setVisible(enabled)
+        self.apply_filter_btn.setVisible(enabled)
+        for cb in self._vendor_checkboxes:
+            cb.setEnabled(enabled)
+
+    def _set_all_vendors(self, checked: bool) -> None:
+        for cb in self._vendor_checkboxes:
+            cb.setChecked(checked)
+
+    def _selected_target_folders(self) -> list[str] | None:
+        if not self.filter_vendor_cb.isChecked():
+            return None
+        return [
+            str(cb.property("folder_name"))
+            for cb in self._vendor_checkboxes
+            if cb.isChecked() and cb.property("folder_name")
+        ]
+
+    def _set_filter_controls_enabled(self, enabled: bool) -> None:
+        self.filter_vendor_cb.setEnabled(enabled)
+        self.vendor_select_all_btn.setEnabled(enabled)
+        self.vendor_clear_all_btn.setEnabled(enabled)
+        self.apply_filter_btn.setEnabled(enabled)
+        sub_enabled = enabled and self.filter_vendor_cb.isChecked()
+        for cb in self._vendor_checkboxes:
+            cb.setEnabled(sub_enabled)
+
     @staticmethod
     def _format_size(num: int | None) -> str:
         if num is None:
@@ -1351,6 +1651,16 @@ class IntegrityCheckDialog(QDialog):
         ):
             return
 
+        target_folders = self._selected_target_folders()
+        if target_folders is not None and len(target_folders) == 0:
+            QMessageBox.information(
+                self,
+                "提示",
+                "請至少勾選一個要掃描的分類廠商（資料夾），或取消勾選「僅掃描指定分類廠商」。",
+            )
+            return
+
+        self._last_target_folders = target_folders
         self.issue_tree.clear()
         self.summary_label.setText("正在背景比對資料庫與本機磁碟檔案...")
         self.progress_label.setText("準備開始比對（大型 CAD 圖檔可能需要數秒，可隨時停止）...")
@@ -1358,9 +1668,10 @@ class IntegrityCheckDialog(QDialog):
         self.reaudit_btn.setEnabled(False)
         self.select_all_btn.setEnabled(False)
         self.unselect_all_btn.setEnabled(False)
+        self._set_filter_controls_enabled(False)
         self.stop_btn.setEnabled(True)
 
-        self.audit_worker = AuditWorker()
+        self.audit_worker = AuditWorker(target_folders=target_folders)
         self.audit_worker.progress_updated.connect(self._on_audit_progress)
         self.audit_worker.finished_audit.connect(self._on_audit_finished)
         self.audit_worker.start()
@@ -1372,6 +1683,7 @@ class IntegrityCheckDialog(QDialog):
     def _on_audit_finished(self, result_obj: object, error_msg: str) -> None:
         self.stop_btn.setEnabled(False)
         self.reaudit_btn.setEnabled(True)
+        self._set_filter_controls_enabled(True)
 
         if error_msg or not isinstance(result_obj, oa.IntegrityAuditResult):
             self.summary_label.setText("比對失敗")
@@ -1382,8 +1694,14 @@ class IntegrityCheckDialog(QDialog):
 
         result = result_obj
         self.audit_result = result
+        if self._last_target_folders is None:
+            scope_text = "全部廠商"
+        elif len(self._last_target_folders) <= 4:
+            scope_text = "、".join(self._last_target_folders)
+        else:
+            scope_text = f"{'、'.join(self._last_target_folders[:3])} 等 {len(self._last_target_folders)} 家"
         self.summary_label.setText(
-            f"共檢查 {result.total_records} 筆紀錄 ｜ 正常：{result.ok_count} ｜ "
+            f"範圍：{scope_text} ｜ 共檢查 {result.total_records} 筆紀錄 ｜ 正常：{result.ok_count} ｜ "
             f"建立舊檔指紋：{result.backfilled_count} ｜ 缺檔：{result.missing_count} ｜ "
             f"已變更：{result.modified_count} ｜ 已另存備份：{result.backed_up_count}"
         )
@@ -1477,6 +1795,7 @@ class IntegrityCheckDialog(QDialog):
         self.reaudit_btn.setEnabled(False)
         self.select_all_btn.setEnabled(False)
         self.unselect_all_btn.setEnabled(False)
+        self._set_filter_controls_enabled(False)
         self.stop_btn.setEnabled(True)
         self.progress_label.setText(f"正在連線 Classic Outlook 搜尋原信件（共 {len(selected)} 項）...")
 
@@ -1507,6 +1826,7 @@ class IntegrityCheckDialog(QDialog):
     def _on_repair_finished(self, stats: dict, error_msg: str) -> None:
         self.stop_btn.setEnabled(False)
         self.reaudit_btn.setEnabled(True)
+        self._set_filter_controls_enabled(True)
         self.run_audit()
         if self.on_repaired is not None:
             self.on_repaired()
@@ -1561,6 +1881,13 @@ class MainWindow(QMainWindow):
         self._tray_notified = False
         self.tray_icon: QSystemTrayIcon | None = None
         self._themed_buttons: list[tuple[QPushButton, str, str]] = []
+        self._last_run_source = "manual_gui"
+        self._next_auto_run_at: datetime | None = None
+        self._exec_state_kind = "idle"
+        self._exec_state_text = "待命中"
+        self._local_server: QLocalServer | None = None
+        self._auto_timer = QTimer(self)
+        self._auto_timer.timeout.connect(self._on_auto_schedule_tick)
 
         self.settings = QSettings("OutlookArchiver", "CADTool")
         saved_mode = str(self.settings.value("ui/theme_mode", "light"))
@@ -1580,6 +1907,7 @@ class MainWindow(QMainWindow):
 
         self._load_rules_into_editor()
         self._load_history_table()
+        self._apply_auto_schedule_settings(trigger_startup_if_enabled=True)
 
     def _register_icon_button(self, btn: QPushButton, icon_name: str, role: str = "default") -> QPushButton:
         """註冊按鈕的向量圖示，隨主題切換自動更新顏色。"""
@@ -1650,10 +1978,17 @@ class MainWindow(QMainWindow):
 
     def _quit_application(self) -> None:
         self._force_quit = True
+        self._auto_timer.stop()
         self._save_app_config()
         if self.worker and self.worker.isRunning():
             self.worker.request_cancel()
             self.worker.wait(5000)
+        if self._local_server is not None:
+            try:
+                self._local_server.close()
+            except Exception:
+                pass
+            self._local_server = None
         self._cleanup_tray_icon()
         app = QApplication.instance()
         if app is not None:
@@ -1690,6 +2025,7 @@ class MainWindow(QMainWindow):
         )
         for card in self.stat_cards:
             card.apply_theme(theme)
+        self._apply_exec_state_pill_style()
 
         if hasattr(self, "_rule_delegate"):
             self._rule_delegate.set_theme(theme)
@@ -1780,7 +2116,7 @@ class MainWindow(QMainWindow):
         status_bar.setSizeGripEnabled(False)
         self.setStatusBar(status_bar)
 
-        self.status_label = QLabel("就緒（使用 Classic Outlook COM 介面）")
+        self.status_label = QLabel("")
         self.status_label.setContentsMargins(6, 0, 0, 0)
         self.config_status_label = QLabel("")
         self.config_status_label.setContentsMargins(0, 0, 8, 0)
@@ -1793,8 +2129,105 @@ class MainWindow(QMainWindow):
             return
         dirty_suffix = "（未儲存）" if self._is_rules_dirty() else ""
         self.config_status_label.setText(
-            f"設定檔：config.json ｜ 規則：{len(self.rules)} 條 (rules.md{dirty_suffix})"
+            f"設定：config.json ｜ 規則：{len(self.rules)} 條 (rules.md{dirty_suffix})"
         )
+
+    def _update_schedule_ui_indicators(self) -> None:
+        if hasattr(self, "schedule_btn"):
+            if self.app_config.auto_schedule_enabled:
+                self.schedule_btn.setText(f"自動排程 ({self.app_config.auto_schedule_interval_minutes}m)")
+                next_txt = (
+                    self._next_auto_run_at.strftime("%H:%M:%S")
+                    if self._next_auto_run_at is not None
+                    else "待排定"
+                )
+                self.schedule_btn.setToolTip(
+                    f"內建排程已啟用：每 {self.app_config.auto_schedule_interval_minutes} 分鐘自動歸檔\n"
+                    f"下次預計執行：{next_txt}"
+                )
+            else:
+                self.schedule_btn.setText("自動排程 (關)")
+                self.schedule_btn.setToolTip("內建自動排程已停用，點擊進行設定")
+
+        if hasattr(self, "next_check_label"):
+            if self.app_config.auto_schedule_enabled:
+                next_full = (
+                    self._next_auto_run_at.strftime("%Y-%m-%d %H:%M:%S")
+                    if self._next_auto_run_at is not None
+                    else "待排定"
+                )
+                self.next_check_label.setText(next_full)
+            else:
+                self.next_check_label.setText("未啟用")
+
+        if self.tray_icon is not None:
+            sched_tip = (
+                f"內建排程：每 {self.app_config.auto_schedule_interval_minutes} 分鐘"
+                if self.app_config.auto_schedule_enabled
+                else "內建排程：已停用"
+            )
+            self.tray_icon.setToolTip(f"Outlook 附件自動分類歸檔工具 {oa.APP_VERSION}\n{sched_tip}")
+        self._update_config_status_bar()
+
+    def _apply_exec_state_pill_style(self) -> None:
+        if not hasattr(self, "exec_state_pill"):
+            return
+        theme = self._active_theme
+        kind = self._exec_state_kind
+        if kind == "running":
+            label, color = "執行中", theme["primary"]
+        elif kind == "stopping":
+            label, color = "停止中", theme["log_warning"]
+        elif kind == "success":
+            label, color = "已完成", theme["log_success"]
+        elif kind == "error":
+            label, color = "錯誤", theme["log_error"]
+        elif kind == "warning":
+            label, color = "略過", theme["log_warning"]
+        else:
+            label, color = "待命中", theme["muted_text"]
+
+        self.exec_state_pill.setText(f"● {label}")
+        self.exec_state_pill.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {color}; "
+            f"background: {theme['surface_subtle']}; "
+            f"border: 1px solid {theme['border']}; border-radius: 10px; "
+            f"padding: 3px 10px;"
+        )
+
+    def _set_execution_status(self, kind: str, text: str) -> None:
+        self._exec_state_kind = kind
+        self._exec_state_text = text
+        if hasattr(self, "exec_state_label"):
+            self.exec_state_label.setText(text)
+        self._apply_exec_state_pill_style()
+
+    def _apply_auto_schedule_settings(self, *, trigger_startup_if_enabled: bool = False) -> None:
+        self._auto_timer.stop()
+        if self.app_config.auto_schedule_enabled:
+            interval_min = max(1, int(self.app_config.auto_schedule_interval_minutes))
+            self._auto_timer.start(interval_min * 60 * 1000)
+            self._next_auto_run_at = datetime.now() + timedelta(minutes=interval_min)
+            if trigger_startup_if_enabled and self.app_config.auto_schedule_run_on_startup:
+                QTimer.singleShot(3000, self._on_auto_schedule_tick)
+        else:
+            self._next_auto_run_at = None
+        self._update_schedule_ui_indicators()
+
+    def reload_auto_schedule(self, updated_cfg: oa.AppConfig) -> None:
+        self.app_config = updated_cfg
+        self._apply_auto_schedule_settings(trigger_startup_if_enabled=False)
+
+    def _on_auto_schedule_tick(self) -> None:
+        if not self.app_config.auto_schedule_enabled:
+            return
+        interval_min = max(1, int(self.app_config.auto_schedule_interval_minutes))
+        self._next_auto_run_at = datetime.now() + timedelta(minutes=interval_min)
+        self._update_schedule_ui_indicators()
+        if self.worker and self.worker.isRunning():
+            self._set_execution_status("warning", "執行中（上一次歸檔尚未完成，已略過本次定時排程）")
+            return
+        self._start_run(dry_run=False, source="schedule")
 
     def _on_tab_changed(self, index: int) -> None:
         if self.tabs.widget(index) is self._history_tab:
@@ -1883,15 +2316,11 @@ class MainWindow(QMainWindow):
         self.schedule_btn = self._register_icon_button(QPushButton("自動排程"), "clock")
         self.schedule_btn.clicked.connect(self._open_schedule_dialog)
 
-        clear_log_btn = self._register_icon_button(QPushButton("清除畫面日誌"), "eraser")
-        clear_log_btn.clicked.connect(lambda: self.log_view.clear())
-
         btn_row.addWidget(self.run_btn)
         btn_row.addWidget(self.dry_run_btn)
         btn_row.addWidget(self.stop_btn)
         btn_row.addWidget(self.schedule_btn)
         btn_row.addStretch()
-        btn_row.addWidget(clear_log_btn)
         layout.addLayout(btn_row)
 
         # 數據儀表板卡片（5 張等寬）
@@ -1911,21 +2340,34 @@ class MainWindow(QMainWindow):
         )
         for card in self.stat_cards:
             cards_row.addWidget(card, 1)
-        layout.addLayout(cards_row)
+        layout.addLayout(cards_row, stretch=1)
 
-        # 深色終端機風格日誌卡片
-        log_hint = QLabel("Terminal Output")
-        log_hint.setObjectName("HelperText")
-        log_hint.setFont(_create_mono_font(9))
-        log_card = CardFrame("即時執行日誌", right_widget=log_hint, spacing=10)
-        self.log_view = QPlainTextEdit()
-        self.log_view.setObjectName("TerminalLog")
-        self.log_view.setReadOnly(True)
-        self.log_view.setFont(_create_mono_font(10))
-        self.log_view.setMaximumBlockCount(3000)
-        self.log_view.setPlaceholderText("點擊「開始正式歸檔」或「模擬測試」後，執行日誌將顯示於此...")
-        log_card.body_layout.addWidget(self.log_view)
-        layout.addWidget(log_card, stretch=1)
+        # 執行狀態卡片
+        self.exec_state_pill = QLabel("● 待命中")
+        status_card = CardFrame("執行狀態", right_widget=self.exec_state_pill, spacing=12)
+        status_grid = QGridLayout()
+        status_grid.setHorizontalSpacing(20)
+        status_grid.setVerticalSpacing(12)
+
+        lbl_state = QLabel("當前狀態")
+        lbl_state.setObjectName("StatusRowLabel")
+        self.exec_state_label = QLabel(self._exec_state_text)
+        self.exec_state_label.setObjectName("StatusValueLabel")
+        self.exec_state_label.setWordWrap(True)
+
+        lbl_next = QLabel("下次檢查時間")
+        lbl_next.setObjectName("StatusRowLabel")
+        self.next_check_label = QLabel("待排定")
+        self.next_check_label.setObjectName("StatusTimeLabel")
+        self.next_check_label.setFont(_create_mono_font(11))
+
+        status_grid.addWidget(lbl_state, 0, 0)
+        status_grid.addWidget(self.exec_state_label, 0, 1)
+        status_grid.addWidget(lbl_next, 1, 0)
+        status_grid.addWidget(self.next_check_label, 1, 1)
+        status_grid.setColumnStretch(1, 1)
+        status_card.body_layout.addLayout(status_grid)
+        layout.addWidget(status_card)
 
         return tab
 
@@ -2238,6 +2680,9 @@ class MainWindow(QMainWindow):
             days_back=self.days_spin.value(),
             target_account_email=self.account_edit.text().strip(),
             target_folder_name=self.app_config.target_folder_name,
+            auto_schedule_enabled=self.app_config.auto_schedule_enabled,
+            auto_schedule_interval_minutes=self.app_config.auto_schedule_interval_minutes,
+            auto_schedule_run_on_startup=self.app_config.auto_schedule_run_on_startup,
         )
 
     def _save_app_config(self) -> None:
@@ -2270,10 +2715,11 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "提示", "尚未產生日誌檔案。")
 
-    def _start_run(self, *, dry_run: bool) -> None:
+    def _start_run(self, *, dry_run: bool, source: str = "manual_gui") -> None:
         if self.worker and self.worker.isRunning():
             return
 
+        self._last_run_source = source
         self._save_app_config()
         output_root = Path(self.app_config.output_root_dir)
         days_val = self.app_config.days_back
@@ -2286,7 +2732,13 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(False)
         self.dry_run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.status_label.setText("正在執行模擬測試..." if dry_run else "正在掃描並歸檔 Outlook 附件...")
+        if dry_run:
+            self._set_execution_status("running", "模擬測試執行中")
+        elif source == "schedule":
+            self._set_execution_status("running", "自動排程歸檔執行中")
+        else:
+            self._set_execution_status("running", "正式歸檔執行中")
+        self.status_label.setText("")
 
         self.worker = ArchiveWorker(
             dry_run=dry_run,
@@ -2296,8 +2748,8 @@ class MainWindow(QMainWindow):
             ignore_inline=oa.IGNORE_INLINE_IMAGES,
             use_datetime_subfolder=oa.USE_DATETIME_SUBFOLDER,
             save_email_html=oa.SAVE_EMAIL_HTML,
+            source=source,
         )
-        self.worker.log_received.connect(self._append_log_line)
         self.worker.progress_updated.connect(self._on_progress_updated)
         self.worker.finished_run.connect(self._on_run_finished)
         self.worker.start()
@@ -2306,52 +2758,7 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.request_cancel()
             self.stop_btn.setEnabled(False)
-            self.status_label.setText("正在安全停止掃描...")
-
-    def _append_log_line(self, levelno: int, message: str) -> None:
-        theme = self._active_theme
-        cursor = self.log_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-
-        is_success = "[DRY-RUN]" in message or "已儲存附件" in message or "執行結束" in message
-        if levelno >= logging.ERROR:
-            body_color = theme["terminal_error"]
-            tag_color = theme["terminal_error"]
-        elif levelno >= logging.WARNING:
-            body_color = theme["terminal_warning"]
-            tag_color = theme["terminal_warning"]
-        elif is_success:
-            body_color = theme["terminal_success"]
-            tag_color = theme["terminal_success"]
-        else:
-            body_color = theme["terminal_text"]
-            tag_color = theme["terminal_info"]
-
-        match = re.match(
-            r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:,\d+)?)\s+(\[[A-Z]+\])\s*(.*)$",
-            message,
-        )
-        if match:
-            ts_part, level_part, rest_part = match.groups()
-            ts_fmt = QTextCharFormat()
-            ts_fmt.setForeground(QColor(theme["terminal_ts"]))
-            cursor.insertText(ts_part + " ", ts_fmt)
-
-            tag_fmt = QTextCharFormat()
-            tag_fmt.setForeground(QColor(tag_color))
-            tag_fmt.setFontWeight(QFont.Weight.Bold)
-            cursor.insertText(level_part + " ", tag_fmt)
-
-            body_fmt = QTextCharFormat()
-            body_fmt.setForeground(QColor(body_color))
-            cursor.insertText(rest_part + "\n", body_fmt)
-        else:
-            body_fmt = QTextCharFormat()
-            body_fmt.setForeground(QColor(body_color))
-            cursor.insertText(message + "\n", body_fmt)
-
-        self.log_view.setTextCursor(cursor)
-        self.log_view.ensureCursorVisible()
+            self._set_execution_status("stopping", "正在安全停止掃描...")
 
     def _on_progress_updated(self, stats: dict, current_subject: str) -> None:
         self.card_scanned.set_value(stats.get("scanned_mails", 0))
@@ -2360,7 +2767,7 @@ class MainWindow(QMainWindow):
         self.card_skipped_att.set_value(stats.get("skipped_attachments", 0))
         self.card_errors.set_value(stats.get("errors", 0))
         short_subj = (current_subject[:45] + "...") if len(current_subject) > 45 else current_subject
-        self.status_label.setText(f"處理中：{short_subj}")
+        self._set_execution_status("running", f"處理中：{short_subj}")
 
     def _on_run_finished(self, stats: dict, error_msg: str) -> None:
         self.card_scanned.set_value(stats.get("scanned_mails", 0))
@@ -2375,8 +2782,8 @@ class MainWindow(QMainWindow):
         self._load_history_table()
 
         if error_msg:
-            self.status_label.setText(f"執行失敗：{error_msg}")
-            if self.isVisible():
+            self._set_execution_status("error", f"執行失敗：{error_msg}")
+            if self._last_run_source != "schedule" and self.isVisible():
                 QMessageBox.warning(self, "執行錯誤", error_msg)
             elif self.tray_icon is not None and self.tray_icon.isVisible():
                 self.tray_icon.showMessage(
@@ -2386,10 +2793,11 @@ class MainWindow(QMainWindow):
                     4000,
                 )
         else:
+            finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._set_execution_status("success", f"上次完成於 {finished_at}")
             summary_msg = (
                 f"完成：掃描 {stats.get('scanned_mails', 0)} 封，儲存 {stats.get('saved_attachments', 0)} 個附件"
             )
-            self.status_label.setText(summary_msg)
             if (
                 not self.isVisible()
                 and self.tray_icon is not None
@@ -2599,7 +3007,7 @@ class MainWindow(QMainWindow):
             store = oa.StateStore(oa.STATE_DB_PATH)
             try:
                 sig = store.get_downloaded_signature()
-                rows = store.list_downloaded_attachments(limit=5000)
+                rows = store.list_downloaded_attachments(limit=None)
             finally:
                 store.close()
 
@@ -2934,6 +3342,10 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             QMessageBox.warning(self, "請稍候", "執行中無法清空防重複紀錄。")
             return
+        busy, holder = oa.ExecutionLock.is_busy(oa.get_execution_lock_path(oa.STATE_DB_PATH))
+        if busy:
+            QMessageBox.warning(self, "請稍候", f"目前有其他作業正在執行中（{holder}），請稍候再清空防重複紀錄。")
+            return
         reply = QMessageBox.warning(
             self,
             "確認清空防重複紀錄",
@@ -2983,11 +3395,24 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        self._auto_timer.stop()
         if self.worker and self.worker.isRunning():
             self.worker.request_cancel()
             self.worker.wait(5000)
+        if self._local_server is not None:
+            try:
+                self._local_server.close()
+            except Exception:
+                pass
+            self._local_server = None
         self._cleanup_tray_icon()
         super().closeEvent(event)
+
+
+def build_single_instance_server_name(base_dir: Path = oa.BASE_DIR) -> str:
+    """依工具資料夾路徑產生單實例 IPC 名稱，避免同目錄重複開啟 GUI。"""
+    digest = hashlib.sha1(str(base_dir.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+    return f"OutlookArchiver_GUI_{digest}"
 
 
 def main() -> int:
@@ -2995,6 +3420,8 @@ def main() -> int:
         return oa.main(["--source", "schedule"])
     if "--cli-dry-run" in sys.argv:
         return oa.main(["--dry-run", "--limit", "5", "--source", "manual"])
+
+    start_minimized = "--minimized" in sys.argv
 
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
@@ -3004,12 +3431,47 @@ def main() -> int:
         pass
 
     app = QApplication(sys.argv)
+
+    server_name = build_single_instance_server_name(oa.BASE_DIR)
+    probe_socket = QLocalSocket()
+    probe_socket.connectToServer(server_name)
+    if probe_socket.waitForConnected(250):
+        if not start_minimized:
+            probe_socket.write(b"SHOW\n")
+            probe_socket.waitForBytesWritten(300)
+        probe_socket.disconnectFromServer()
+        return 0
+
     app.setFont(QFont("Microsoft JhengHei UI", 10))
     app_icon = _resolve_app_icon()
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
     win = MainWindow()
-    win.show()
+
+    QLocalServer.removeServer(server_name)
+    local_server = QLocalServer(app)
+    if local_server.listen(server_name):
+        def _on_new_instance_connection() -> None:
+            while local_server.hasPendingConnections():
+                conn = local_server.nextPendingConnection()
+                if conn is None:
+                    continue
+                conn.waitForReadyRead(200)
+                payload = bytes(conn.readAll())
+                conn.close()
+                if b"SHOW" in payload:
+                    win._restore_from_tray()
+
+        local_server.newConnection.connect(_on_new_instance_connection)
+        win._local_server = local_server
+
+    if start_minimized:
+        if win.tray_icon is not None and win.tray_icon.isVisible():
+            win.hide()
+        else:
+            win.showMinimized()
+    else:
+        win.show()
     return app.exec()
 
 

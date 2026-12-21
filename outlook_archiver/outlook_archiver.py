@@ -29,7 +29,7 @@ from urllib.parse import quote
 # ==============================================================================
 # 可調參數設定區（依實際需求調整）
 # ==============================================================================
-APP_VERSION = "V1.3.1"
+APP_VERSION = "V1.4.0"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
@@ -56,6 +56,146 @@ def get_default_output_root(base_dir: Path = BASE_DIR) -> Path:
 OUTPUT_ROOT_DIR = get_default_output_root(BASE_DIR)
 STATE_DB_PATH = BASE_DIR / "state.db"
 LOG_DIR = BASE_DIR / "logs"
+
+
+def get_execution_lock_path(state_db_path: Path = STATE_DB_PATH) -> Path:
+    """回傳與指定 state.db 同目錄的跨行程互斥鎖檔案路徑。"""
+    return state_db_path.with_name(".archiver.lock")
+
+
+class ExecutionLockBusyError(RuntimeError):
+    """當已有另一個歸檔或補檔行程執行中時拋出。"""
+
+    def __init__(self, holder_desc: str) -> None:
+        self.holder_desc = holder_desc
+        super().__init__(f"已有另一個歸檔作業執行中：{holder_desc}")
+
+
+class ExecutionLock:
+    """使用作業系統檔案鎖（Windows msvcrt / POSIX fcntl）防止手動與排程併發衝突。"""
+
+    def __init__(
+        self,
+        lock_path: Path | None = None,
+        owner_label: str = "手動執行",
+    ) -> None:
+        self.lock_path = lock_path or get_execution_lock_path(STATE_DB_PATH)
+        self.meta_path = self.lock_path.with_name(f"{self.lock_path.name}.meta")
+        self.owner_label = owner_label
+        self._fd: int | None = None
+
+    @staticmethod
+    def _lock_fd(fd: int) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def describe_holder(self) -> str:
+        """讀取目前持有鎖的行程描述資訊，若無法讀取則回傳預設說明。"""
+        try:
+            if self.meta_path.exists():
+                data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                owner = str(data.get("owner") or "").strip()
+                pid = data.get("pid")
+                started_at = str(data.get("started_at") or "").strip()
+                details: list[str] = []
+                if pid:
+                    details.append(f"PID {pid}")
+                if started_at:
+                    details.append(f"{started_at} 開始")
+                if owner and details:
+                    return f"{owner}（{'，'.join(details)}）"
+                if owner:
+                    return owner
+        except Exception:
+            pass
+        return "另一項歸檔或補檔作業"
+
+    def try_acquire(self) -> bool:
+        """嘗試以非阻塞方式取得執行鎖，成功回傳 True，若已被佔用則回傳 False。"""
+        if self._fd is not None:
+            return True
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR)
+        try:
+            self._lock_fd(fd)
+        except OSError:
+            os.close(fd)
+            return False
+
+        self._fd = fd
+        try:
+            payload = {
+                "pid": os.getpid(),
+                "owner": self.owner_label,
+                "started_at": datetime.now().strftime("%H:%M:%S"),
+            }
+            self.meta_path.write_text(
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        return True
+
+    def acquire(self) -> None:
+        """取得執行鎖；若已有其他行程持有鎖則拋出 ExecutionLockBusyError。"""
+        if not self.try_acquire():
+            raise ExecutionLockBusyError(self.describe_holder())
+
+    def release(self) -> None:
+        """釋放執行鎖並清理中繼描述檔。"""
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            self.meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self._unlock_fd(fd)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @classmethod
+    def is_busy(cls, lock_path: Path | None = None) -> tuple[bool, str]:
+        """快速檢查目前是否有其他行程持有執行鎖。"""
+        probe = cls(lock_path=lock_path, owner_label="")
+        if probe.try_acquire():
+            probe.release()
+            return False, ""
+        return True, probe.describe_holder()
+
+    def __enter__(self) -> ExecutionLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.release()
 LOG_RETENTION_DAYS = 15
 _DAILY_LOG_NAME_RE = re.compile(r"^archiver_(\d{4}-\d{2}-\d{2})\.log$")
 
@@ -499,6 +639,9 @@ class AppConfig:
     days_back: int = 7
     target_account_email: str = ""
     target_folder_name: str = ""
+    auto_schedule_enabled: bool = True
+    auto_schedule_interval_minutes: int = 30
+    auto_schedule_run_on_startup: bool = True
 
 
 def load_app_config(
@@ -529,11 +672,19 @@ def load_app_config(
             days_val = default_days
         acct = str(raw.get("target_account_email") or "").strip()
         folder = str(raw.get("target_folder_name") or "").strip()
+        auto_enabled = bool(raw.get("auto_schedule_enabled", True))
+        interval_val = int(raw.get("auto_schedule_interval_minutes", 30))
+        if interval_val < 1:
+            interval_val = 30
+        run_on_startup = bool(raw.get("auto_schedule_run_on_startup", True))
         return AppConfig(
             output_root_dir=out_dir,
             days_back=days_val,
             target_account_email=acct,
             target_folder_name=folder,
+            auto_schedule_enabled=auto_enabled,
+            auto_schedule_interval_minutes=interval_val,
+            auto_schedule_run_on_startup=run_on_startup,
         )
     except Exception:
         return AppConfig(
@@ -552,6 +703,9 @@ def save_app_config(cfg: AppConfig, config_path: Path = CONFIG_FILE) -> None:
         "days_back": cfg.days_back,
         "target_account_email": cfg.target_account_email,
         "target_folder_name": cfg.target_folder_name,
+        "auto_schedule_enabled": bool(cfg.auto_schedule_enabled),
+        "auto_schedule_interval_minutes": max(1, int(cfg.auto_schedule_interval_minutes)),
+        "auto_schedule_run_on_startup": bool(cfg.auto_schedule_run_on_startup),
     }
     config_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -567,13 +721,20 @@ def build_scheduler_command(
     *,
     is_frozen: bool | None = None,
     executable_path: str | None = None,
+    mode: str = "startup",
 ) -> tuple[str, str, str]:
-    """回傳工作排程器使用的 (Execute, Arguments, WorkingDirectory)。"""
+    """回傳工作排程器使用的 (Execute, Arguments, WorkingDirectory)。
+
+    mode:
+    - "startup"（預設）：開機／登入時啟動 GUI 常駐系統列，由本工具內建排程負責定時歸檔。
+    - "auto"：舊版由工作排程器定時呼叫的單次無聲掃描模式。
+    """
     frozen = getattr(sys, "frozen", False) if is_frozen is None else is_frozen
     exe = executable_path or sys.executable
     if frozen:
         exe_path = Path(exe).resolve()
-        return str(exe_path), "--auto", str(exe_path.parent)
+        arg = "--minimized" if mode == "startup" else "--auto"
+        return str(exe_path), arg, str(exe_path.parent)
 
     venv_pythonw = base_dir / ".venv" / "Scripts" / "pythonw.exe"
     if venv_pythonw.exists():
@@ -582,6 +743,11 @@ def build_scheduler_command(
         exe_p = Path(exe)
         pyw_sibling = exe_p.with_name("pythonw.exe")
         py_exec = str(pyw_sibling if pyw_sibling.exists() else exe_p)
+
+    if mode == "startup":
+        gui_script = base_dir / "outlook_archiver_gui.py"
+        return py_exec, f'-X utf8 "{gui_script}" --minimized', str(base_dir)
+
     script_path = base_dir / "outlook_archiver.py"
     return py_exec, f'-X utf8 "{script_path}" --source schedule', str(base_dir)
 
@@ -606,9 +772,14 @@ def query_windows_scheduled_task(task_name: str = DEFAULT_TASK_NAME) -> dict[str
         "if (-not $t) { exit 0 }; "
         "$i = Get-ScheduledTaskInfo -TaskName $t.TaskName; "
         "$trig = $t.Triggers | Select-Object -First 1; "
+        "$trigClass = if ($trig) { [string]$trig.CimClass.CimClassName } else { '' }; "
+        "$trigType = if ($trigClass -eq 'MSFT_TaskLogonTrigger') { 'AtLogOn' } "
+        "elseif ($trigClass -eq 'MSFT_TaskBootTrigger') { 'AtStartup' } "
+        "elseif ($trigClass) { 'Interval' } else { '' }; "
         "[PSCustomObject]@{"
         "  TaskName=$t.TaskName;"
         "  State=[string]$t.State;"
+        "  TriggerType=$trigType;"
         "  Execute=$t.Actions[0].Execute;"
         "  Arguments=[string]$t.Actions[0].Arguments;"
         "  StartBoundary=[string]$trig.StartBoundary;"
@@ -632,30 +803,46 @@ def register_windows_scheduled_task(
     start_time: str = "08:30",
     interval_minutes: int = 30,
     base_dir: Path = BASE_DIR,
+    mode: str = "startup",
 ) -> None:
-    """建立或更新背景靜默自動歸檔 Windows 排程（僅在使用者登入時執行）。"""
-    execute, args, workdir = build_scheduler_command(base_dir=base_dir)
+    """建立或更新 Windows 排程。
+
+    預設 mode="startup"：僅於使用者開機登入時於系統列自動啟動本工具，
+    後續定時掃描完全交由工具內建排程執行。
+    """
+    execute, args, workdir = build_scheduler_command(base_dir=base_dir, mode=mode)
     # 以單引號跳脫 PowerShell 字串
     exec_ps = execute.replace("'", "''")
     args_ps = args.replace("'", "''")
     work_ps = workdir.replace("'", "''")
     args_param = f"-Argument '{args_ps}'" if args else ""
 
+    if mode == "startup":
+        trigger_ps = "$trigger = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; "
+        time_limit_ps = "-ExecutionTimeLimit ([TimeSpan]::Zero)"
+        desc_ps = "登入 Windows 時自動啟動 Outlook 附件歸檔工具（縮至系統列由程式內建排程定時執行）"
+    else:
+        trigger_ps = (
+            f"$trigger = New-ScheduledTaskTrigger -Daily -At '{start_time}'; "
+            f"$rep = (New-ScheduledTaskTrigger -Once -At '{start_time}' "
+            f"-RepetitionInterval (New-TimeSpan -Minutes {int(interval_minutes)}) "
+            "-RepetitionDuration (New-TimeSpan -Hours 23 -Minutes 55)).Repetition; "
+            "$trigger.Repetition = $rep; "
+        )
+        time_limit_ps = "-ExecutionTimeLimit (New-TimeSpan -Minutes 15)"
+        desc_ps = "定時自動歸檔 Outlook 信件附件（背景靜默執行）"
+
     ps = (
         "$ErrorActionPreference = 'Stop'; "
         f"$action = New-ScheduledTaskAction -Execute '{exec_ps}' {args_param} -WorkingDirectory '{work_ps}'; "
-        f"$trigger = New-ScheduledTaskTrigger -Daily -At '{start_time}'; "
-        f"$rep = (New-ScheduledTaskTrigger -Once -At '{start_time}' "
-        f"-RepetitionInterval (New-TimeSpan -Minutes {int(interval_minutes)}) "
-        "-RepetitionDuration (New-TimeSpan -Hours 23 -Minutes 55)).Repetition; "
-        "$trigger.Repetition = $rep; "
+        f"{trigger_ps}"
         "$principal = New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" "
         "-LogonType Interactive -RunLevel Limited; "
         "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
-        "-StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15); "
+        f"-StartWhenAvailable -MultipleInstances IgnoreNew {time_limit_ps}; "
         f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger "
         "-Principal $principal -Settings $settings "
-        "-Description '定時自動歸檔 Outlook 信件附件（背景靜默執行）' -Force | Out-Null"
+        f"-Description '{desc_ps}' -Force | Out-Null"
     )
     res = _run_powershell_no_window(ps, timeout=20)
     if res.returncode != 0:
@@ -856,7 +1043,7 @@ class StateStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(self.db_path, timeout=30.0)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -985,16 +1172,48 @@ class StateStore:
         ).fetchone()
         return (int(row[0]), str(row[1])) if row else (0, "")
 
-    def list_tracked_attachments(self, limit: int = 50000) -> list[TrackedAttachment]:
-        """由新到舊回傳資料庫內已追蹤附件與指紋資訊。"""
+    def list_tracked_folders(self) -> list[str]:
+        """回傳資料庫中已追蹤附件涵蓋的所有目標資料夾（廠商名稱）。"""
         rows = self._conn.execute(
             """
+            SELECT DISTINCT target_folder
+            FROM processed_attachments
+            WHERE target_folder IS NOT NULL AND TRIM(target_folder) != ''
+            ORDER BY target_folder
+            """
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def list_tracked_attachments(
+        self,
+        limit: int | None = 50000,
+        target_folders: Sequence[str] | None = None,
+    ) -> list[TrackedAttachment]:
+        """由新到舊回傳資料庫內已追蹤附件與指紋資訊（可選擇僅查詢指定廠商資料夾）。"""
+        where_sql = ""
+        params: list[Any] = []
+        if target_folders is not None:
+            cleaned = [str(f).strip() for f in target_folders if str(f).strip()]
+            if not cleaned:
+                return []
+            placeholders = ", ".join("?" for _ in cleaned)
+            where_sql = f"WHERE target_folder IN ({placeholders})"
+            params.extend(cleaned)
+
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT ?"
+            params.append(limit)
+
+        rows = self._conn.execute(
+            f"""
             SELECT message_key, attachment_key, saved_path, target_folder, processed_at, file_size, sha256
             FROM processed_attachments
+            {where_sql}
             ORDER BY processed_at DESC
-            LIMIT ?
+            {limit_sql}
             """,
-            (limit,),
+            params,
         ).fetchall()
         return [
             TrackedAttachment(
@@ -1009,17 +1228,17 @@ class StateStore:
             for r in rows
         ]
 
-    def list_downloaded_attachments(self, limit: int = 500) -> list[tuple[str, str, str]]:
+    def list_downloaded_attachments(self, limit: int | None = None) -> list[tuple[str, str, str]]:
         """依時間由新到舊回傳已下載附件清單 (processed_at, target_folder, saved_path)。"""
-        rows = self._conn.execute(
-            """
+        base_sql = """
             SELECT processed_at, target_folder, saved_path
             FROM processed_attachments
             ORDER BY processed_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        """
+        if limit is not None:
+            rows = self._conn.execute(f"{base_sql} LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = self._conn.execute(base_sql).fetchall()
         return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
 
     def clear_all(self) -> None:
@@ -2114,11 +2333,15 @@ def inspect_archived_files(
     *,
     backfill_legacy: bool = True,
     limit: int = 50000,
+    target_folders: Sequence[str] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> IntegrityAuditResult:
     """比對 state.db 與磁碟上已歸檔檔案，偵測缺檔、內容變更與補齊舊紀錄指紋。"""
-    tracked = state_store.list_tracked_attachments(limit=limit)
+    tracked = state_store.list_tracked_attachments(
+        limit=limit,
+        target_folders=target_folders,
+    )
     total = len(tracked)
     ok_count = 0
     backfilled_count = 0
@@ -2490,45 +2713,59 @@ def main(argv: list[str] | None = None) -> int:
         output_root,
     )
 
+    lock = ExecutionLock(get_execution_lock_path(STATE_DB_PATH), owner_label=source_label)
     try:
-        if ensure_rules_file(RULES_FILE):
-            logger.info("未偵測到 rules.md，已自動建立範本規則檔：%s", RULES_FILE)
-        rules = parse_rules_markdown(RULES_FILE)
-        logger.info("已載入 %d 條分類規則：%s", len(rules), [r.folder_name for r in rules])
-    except Exception as exc:
-        logger.error("讀取分類規則失敗：%s", exc)
-        return 1
+        lock.acquire()
+    except ExecutionLockBusyError as exc:
+        logger.warning(
+            "偵測到%s正在執行中，本次 [%s] 自動略過，以避免併發寫檔衝突。",
+            exc.holder_desc,
+            source_label,
+        )
+        return 0 if (effective_source == "schedule" or args.auto) else 1
 
-    state_store = StateStore(STATE_DB_PATH)
     try:
-        _, namespace = connect_outlook(logger)
-        folder = resolve_target_folder(namespace, account_email, folder_name)
-        logger.info("已定位目標資料夾：%s", getattr(folder, "FolderPath", getattr(folder, "Name", "")))
+        try:
+            if ensure_rules_file(RULES_FILE):
+                logger.info("未偵測到 rules.md，已自動建立範本規則檔：%s", RULES_FILE)
+            rules = parse_rules_markdown(RULES_FILE)
+            logger.info("已載入 %d 條分類規則：%s", len(rules), [r.folder_name for r in rules])
+        except Exception as exc:
+            logger.error("讀取分類規則失敗：%s", exc)
+            return 1
 
-        stats = process_mailbox(
-            folder=folder,
-            rules=rules,
-            state_store=state_store,
-            output_root=output_root,
-            logger=logger,
-            dry_run=args.dry_run,
-            days_back=days_back,
-            limit=args.limit,
-        )
-        logger.info(
-            "=== 執行完成 | 掃描信件: %d | 略過已檢查: %d | 儲存附件: %d | 排除附件: %d | 錯誤: %d ===",
-            stats["scanned_mails"],
-            stats["skipped_checked"],
-            stats["saved_attachments"],
-            stats["skipped_attachments"],
-            stats["errors"],
-        )
-        return 0 if stats["errors"] == 0 else 2
-    except Exception as exc:
-        logger.exception("執行過程發生未預期錯誤：%s", exc)
-        return 1
+        state_store = StateStore(STATE_DB_PATH)
+        try:
+            _, namespace = connect_outlook(logger)
+            folder = resolve_target_folder(namespace, account_email, folder_name)
+            logger.info("已定位目標資料夾：%s", getattr(folder, "FolderPath", getattr(folder, "Name", "")))
+
+            stats = process_mailbox(
+                folder=folder,
+                rules=rules,
+                state_store=state_store,
+                output_root=output_root,
+                logger=logger,
+                dry_run=args.dry_run,
+                days_back=days_back,
+                limit=args.limit,
+            )
+            logger.info(
+                "=== 執行完成 | 掃描信件: %d | 略過已檢查: %d | 儲存附件: %d | 排除附件: %d | 錯誤: %d ===",
+                stats["scanned_mails"],
+                stats["skipped_checked"],
+                stats["saved_attachments"],
+                stats["skipped_attachments"],
+                stats["errors"],
+            )
+            return 0 if stats["errors"] == 0 else 2
+        except Exception as exc:
+            logger.exception("執行過程發生未預期錯誤：%s", exc)
+            return 1
+        finally:
+            state_store.close()
     finally:
-        state_store.close()
+        lock.release()
 
 
 if __name__ == "__main__":
