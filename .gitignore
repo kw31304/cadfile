@@ -13,6 +13,7 @@
 /outlook_archiver/release/
 /outlook_archiver/歸檔圖檔/
 /outlook_archiver/config.json
+/outlook_archiver/rules.md
 *.exe
 *.zip
 *.spec
